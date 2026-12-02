@@ -32,6 +32,8 @@ class ServerEvent(StrEnum):
     PERSONA_AUDIO_END = "PERSONA_AUDIO_END"
     PERSONA_AUDIO_FALLBACK = "PERSONA_AUDIO_FALLBACK"
     STOP_AUDIO = "STOP_AUDIO"
+    # A simulated participant's spoken line (mp3, base64) for the room to play.
+    AGENT_AUDIO = "AGENT_AUDIO"
     TIMER_STARTED = "TIMER_STARTED"
     TIMER_UPDATED = "TIMER_UPDATED"
     SESSION_STARTED = "SESSION_STARTED"
@@ -45,6 +47,8 @@ class ServerEvent(StrEnum):
     TOPIC_RELEASED = "TOPIC_RELEASED"
     TRANSCRIPT_APPENDED = "TRANSCRIPT_APPENDED"
     METRICS_UPDATED = "METRICS_UPDATED"
+    # M14 FR-14.13: the latest ideas on the table, from the Observer's rolling state.
+    IDEAS_UPDATED = "IDEAS_UPDATED"
     EVALUATION_COMPLETED = "EVALUATION_COMPLETED"
     NOTIFICATION = "NOTIFICATION"
     ERROR = "ERROR"

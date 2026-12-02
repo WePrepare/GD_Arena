@@ -6,9 +6,11 @@ with the student and are tracked like anyone else, but only the student is
 evaluated.
 """
 
+import random
 from dataclasses import asdict, dataclass
 
 from services.common.config import settings
+from services.practice.panel import assign_sides, sample_angles, sample_stances
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,8 +36,8 @@ PRESETS: dict[str, Persona] = {
             "arjun",
             "Arjun",
             "The analyst",
-            "Data-driven and precise. Reasons from magnitudes and concrete examples, never "
-            "quotes a specific study or exact figure, and asks others for their evidence.",
+            "Analytical and precise. Reasons step by step, tests what each claim rests "
+            "on, and asks others for their evidence - but never makes up a number.",
             "cjVigY5qzO86Huf0OWal",  # Eric: smooth, trustworthy
         ),
         Persona(
@@ -89,14 +91,23 @@ PRESETS: dict[str, Persona] = {
 }
 
 # Transcript/turn labels for personas. Candidates are single letters (A, B...),
-# so "P1".."P4" can never collide with one.
+# so "P1".."P5" can never collide with one.
 PERSONA_LABEL_PREFIX = "P"
 
 
-def resolve_personas(requested: list[dict]) -> list[dict]:
+def resolve_personas(
+    requested: list[dict],
+    rng: random.Random | None = None,
+    *,
+    student_side: str | None = None,
+) -> list[dict]:
     """Turn a request ({preset} or custom {name, persona, voice_id}) into stored rows.
 
-    Raises ValueError for an unknown preset or an empty custom persona.
+    Each row also gets a sampled stance and private angle (panel.py), so a panel
+    disagrees instead of agreeing politely. With `student_side` ("for" or "against",
+    the for/against format of FR-14.2) the stances are plain for or against instead,
+    split so some of the panel argues with the student. Raises ValueError for an
+    unknown preset or an empty custom persona.
     """
     rows: list[dict] = []
     for index, item in enumerate(requested, start=1):
@@ -125,4 +136,12 @@ def resolve_personas(requested: list[dict]) -> list[dict]:
                 "eagerness": 1.0,
             }
         rows.append({"label": f"{PERSONA_LABEL_PREFIX}{index}", **row})
+    rng = rng or random.Random()
+    stances = (
+        assign_sides(len(rows), student_side, rng)
+        if student_side
+        else sample_stances(len(rows), rng)
+    )
+    for row, stance, angle in zip(rows, stances, sample_angles(len(rows), rng), strict=True):
+        row["stance"], row["angle"] = stance, angle
     return rows

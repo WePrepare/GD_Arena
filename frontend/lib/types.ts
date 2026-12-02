@@ -198,6 +198,8 @@ export interface EvaluationStatus {
   error: string | null;
   queued_at: string;
   completed_at: string | null;
+  /** Set while the report waits for the model allowance; it runs again by itself. */
+  retry_after?: string | null;
 }
 
 export interface EvidenceItem {
@@ -224,6 +226,17 @@ export interface SynthesisBody {
   pattern: string;
   priority_improvement: string;
   caveat: string;
+  /** Absent on reports stored before personalised feedback existed. */
+  strengths?: { point: string; evidence: string; why_it_helped: string }[];
+  focus_areas?: {
+    area: string;
+    what_happened: string;
+    why_it_matters?: string;
+    what_to_do: string;
+    try_saying: string;
+    practice?: string;
+  }[];
+  dimension_notes?: { dimension: string; what_it_measures: string; how_you_did: string }[];
   tool_calls: { tool: string; arguments: Record<string, unknown>; result: unknown }[];
   model: string;
   error: string | null;
@@ -248,6 +261,19 @@ export interface CandidateReportBody {
   /** Points deducted for interrupting, and when each interruption happened (s). */
   penalty?: number;
   interruption_times?: number[];
+  /** Moments someone turned to this candidate by name; `missed` = the floor moved on. */
+  entry_moments?: EntryMoment[];
+  /** FR-14.15: the spec's six contribution measures, counted from the transcript. */
+  spec_dimensions?: Record<string, SpecMeasure>;
+}
+
+export interface EntryMoment {
+  timestamp: string;
+  seconds: number;
+  speaker: string;
+  line: string;
+  quote: string;
+  missed: boolean;
 }
 
 /** One open lobby in the public browser. */
@@ -295,6 +321,26 @@ export interface GroupReportBody {
   participation: Record<string, number>;
   agent_conflicts?: string[];
   agent_failures?: string[];
+  /** FR-14.16: per speaker, leading versus bulldozing, all counted in code. */
+  domination?: Record<string, DominationEntry>;
+  /** FR-14.14: contributions linked by how each answers another. */
+  discourse_graph?: { counts: Record<string, number> };
+  /** Label -> name, AI panelists included. */
+  names?: Record<string, string>;
+}
+
+export interface DominationEntry {
+  index: number;
+  kind: "leading" | "bulldozing" | "balanced";
+  floor_share: number;
+  interrupt_rate: number;
+  uptake: number;
+}
+
+/** FR-14.15: one of the six contribution measures; `score` null = not measured. */
+export interface SpecMeasure {
+  score: number | null;
+  basis: string;
 }
 
 export interface ReportOut<T> {
@@ -324,6 +370,8 @@ export interface HistoryOut {
     overall: number;
     dimensions: Record<string, number>;
     created_at: string;
+    needs_review?: boolean;
+    incomplete?: boolean;
   }[];
 }
 

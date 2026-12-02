@@ -24,7 +24,8 @@ import type {
   PersonaPreset,
 } from "./types";
 
-export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+// PORTS.txt: M14's API is 8114 (8000 is the platform gateway's).
+export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8114";
 
 const ACCESS_KEY = "gd.access_token";
 const REFRESH_KEY = "gd.refresh_token";
@@ -85,6 +86,25 @@ export const tokenStore = {
     localStorage.removeItem(REFRESH_KEY);
   },
 };
+
+/**
+ * Sign in as the student the AI Interviewer platform says this is (M14 Day 4).
+ * The headers are the platform's development identity, which GD's backend
+ * honours only with PLATFORM_BRIDGE=1. The name is URI-encoded: a header is
+ * Latin-1, and a student's name need not be.
+ */
+export async function platformSignIn(candidate: string, name: string): Promise<TokenPair> {
+  const response = await fetch(`${API_URL}/api/v1/auth/platform`, {
+    method: "POST",
+    headers: {
+      "X-Candidate-Id": candidate,
+      "X-Role": "student",
+      "X-Display-Name": encodeURIComponent(name),
+    },
+  });
+  if (!response.ok) throw await toError(response);
+  return (await response.json()) as TokenPair;
+}
 
 async function toError(response: Response): Promise<ApiError> {
   let code = "error";
@@ -228,6 +248,22 @@ export async function uploadAudio(
   return response.json();
 }
 
+/** One line of a finished practice discussion, spoken (audio) or as text for the browser to voice. */
+export type MomentReplay = { kind: "audio"; url: string } | { kind: "text"; text: string };
+
+export async function momentReplay(sessionId: string, seconds: number): Promise<MomentReplay> {
+  const response = await fetch(
+    `${API_URL}/api/v1/practice/${sessionId}/moment-audio?seconds=${encodeURIComponent(seconds)}`,
+    { headers: tokenStore.access ? { Authorization: `Bearer ${tokenStore.access}` } : {} },
+  );
+  if (!response.ok) throw await toError(response);
+  if ((response.headers.get("content-type") ?? "").includes("application/json")) {
+    const body = (await response.json()) as { text: string };
+    return { kind: "text", text: body.text };
+  }
+  return { kind: "audio", url: URL.createObjectURL(await response.blob()) };
+}
+
 export const sessions = {
   create: (body: {
     topic: string;
@@ -287,6 +323,9 @@ export const practice = {
     duration_seconds?: number;
     preparation_seconds?: number;
     personas: PersonaChoice[];
+    format?: "open" | "for_against" | "case";
+    student_side?: "for" | "against";
+    case_brief?: string;
   }) => request<GDSession>("/api/v1/practice", { method: "POST", body, auth: true }),
 };
 

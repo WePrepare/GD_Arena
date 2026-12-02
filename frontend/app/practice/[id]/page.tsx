@@ -8,7 +8,16 @@
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
-import { ArenaHeader, Notices, RoundTable, type SeatInfo } from "@/app/immersive/parts";
+import {
+  ArenaHeader,
+  FloorBars,
+  IdeasStrip,
+  MeetButton,
+  Notices,
+  RoundTable,
+  useSelfCamera,
+  type SeatInfo,
+} from "@/app/immersive/parts";
 import { ApiError, sessions } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import { usePractice } from "@/lib/use-practice";
@@ -22,6 +31,16 @@ export default function PracticeRoomPage() {
   const room = usePractice(id ?? null);
   const [error, setError] = useState<string | null>(null);
   const [ending, setEnding] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [handUp, setHandUp] = useState(false);
+  const camera = useSelfCamera();
+
+  // A raised hand shows as raised until the moderator has had a moment to invite.
+  useEffect(() => {
+    if (!handUp) return;
+    const timer = setTimeout(() => setHandUp(false), 8000);
+    return () => clearTimeout(timer);
+  }, [handUp]);
 
   const state = room.sessionState ?? "";
   const live = state === "LIVE";
@@ -44,9 +63,10 @@ export default function PracticeRoomPage() {
       name: nameOf("A"),
       you: true,
       speaking: room.speaking.includes("A"),
+      muted: room.muted || room.typing,
       level: room.micLevel,
       strikes: room.penalties["A"]?.interruptions,
-      sub: room.muted ? "muted" : room.listening ? "listening" : "mic off",
+      sub: room.typing ? "typing" : room.muted ? "muted" : room.listening ? "listening" : "mic off",
     },
     ...personas.map((p) => ({
       label: p.label,
@@ -60,6 +80,12 @@ export default function PracticeRoomPage() {
 
   const last = room.captions[room.captions.length - 1];
   const penalty = room.penalties["A"]?.penalty ?? 0;
+  const order = ["A", ...personas.map((p) => p.label)];
+
+  function send(event: React.FormEvent) {
+    event.preventDefault();
+    if (room.sendText(draft)) setDraft("");
+  }
 
   async function endNow() {
     setEnding(true);
@@ -93,12 +119,13 @@ export default function PracticeRoomPage() {
         }
       />
 
-      <div>
+      <div className="arena-stage">
         <RoundTable
           seats={seats}
+          selfVideo={{ on: camera.on, stream: camera.stream }}
           centre={
             notStarted ? (
-              <p>Put on headphones, then start when you are ready.</p>
+              <p>Put on headphones, then join when you are ready. Turn your camera on if you like: it stays on your device.</p>
             ) : preparing ? (
               <p>Preparation. The personas will open the discussion when the clock starts.</p>
             ) : last ? (
@@ -111,39 +138,86 @@ export default function PracticeRoomPage() {
             )
           }
         />
-        <Notices notices={room.notices} nameOf={nameOf} />
+        <Notices notices={room.notices} nameOf={nameOf} youLabel="A" />
       </div>
 
       <div className="stack" style={{ gap: "0.7rem" }}>
-        {(error || room.error || room.micError) && (
-          <div className="alert alert--error" style={{ margin: "0 auto" }}>
-            {error ?? room.micError ?? room.error}
+        <IdeasStrip ideas={room.ideas} />
+        {(live || Object.keys(room.floor).length > 0) && (
+          <FloorBars floor={room.floor} order={order} nameOf={nameOf} />
+        )}
+        {room.reconnecting && (
+          <div className="alert alert--error" role="status" style={{ margin: "0 auto" }}>
+            Connection lost. Reconnecting to your discussion; the clock is still running.
           </div>
         )}
-        <div className="arena-foot">
-          {notStarted && (
-            <button type="button" className="arena-btn arena-btn--primary" onClick={() => void room.start()} disabled={!room.connected}>
-              {room.connected ? "Allow microphone and start" : "Connecting…"}
+        {(error || room.error || room.micError || camera.error) && (
+          <div className="alert alert--error" style={{ margin: "0 auto" }}>
+            {error ?? room.micError ?? room.error ?? camera.error}
+            {room.micError && notStarted && (
+              <button type="button" className="arena-btn" style={{ marginLeft: "0.8rem" }} onClick={room.startTyped}>
+                Type instead
+              </button>
+            )}
+          </div>
+        )}
+        {(preparing || live) && room.typing && (
+          <form className="composer" onSubmit={send}>
+            <input
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              placeholder={live ? "Type your point and press Enter" : "The discussion opens when the clock starts"}
+              aria-label="Your turn"
+              maxLength={600}
+              disabled={!live || !room.connected}
+            />
+            <button type="submit" className="arena-btn arena-btn--primary" disabled={!live || !room.connected || !draft.trim()}>
+              Send
             </button>
+          </form>
+        )}
+        <div className="meet-bar">
+          {notStarted && (
+            <>
+              <MeetButton primary icon="mic" label={room.connected ? "Join and speak" : "Connecting…"} onClick={() => void room.start()} disabled={!room.connected} />
+              <MeetButton icon="chat" label="Type instead" onClick={room.startTyped} disabled={!room.connected} />
+              <MeetButton warn icon={camera.on ? "video" : "video-off"} label={camera.on ? "Camera on" : "Camera off"} on={!camera.on} onClick={() => void camera.toggle()} />
+            </>
           )}
           {(preparing || live) && (
             <>
-              <button type="button" className="arena-btn" onClick={room.toggleMute} aria-pressed={room.muted}>
-                {room.muted ? "Unmute" : "Mute"}
-              </button>
-              <div className="mic-meter" aria-hidden style={{ ["--lvl" as string]: room.muted ? 0 : room.micLevel }}>
-                <span />
-              </div>
-              <button type="button" className="arena-btn arena-btn--danger" onClick={endNow} disabled={ending}>
-                {ending ? "Ending…" : "Finish and get my report"}
-              </button>
+              {!room.typing && (
+                <>
+                  <MeetButton warn icon={room.muted ? "mic-off" : "mic"} label={room.muted ? "Unmute" : "Mute"} on={room.muted} onClick={room.toggleMute} />
+                  <div className="mic-meter" aria-hidden style={{ ["--lvl" as string]: room.muted ? 0 : room.micLevel }}>
+                    <span />
+                  </div>
+                </>
+              )}
+              <MeetButton warn icon={camera.on ? "video" : "video-off"} label={camera.on ? "Camera on" : "Camera off"} on={!camera.on} onClick={() => void camera.toggle()} />
+              {live && (
+                <MeetButton
+                  icon="hand"
+                  label={handUp ? "Hand raised" : "Raise hand"}
+                  on={handUp}
+                  disabled={handUp}
+                  onClick={() => {
+                    room.raiseHand();
+                    setHandUp(true);
+                  }}
+                />
+              )}
+              <span className="meet-sep" aria-hidden />
+              <MeetButton danger icon="phone-off" label={ending ? "Ending…" : "Leave and get report"} onClick={endNow} disabled={ending || !live} />
             </>
           )}
         </div>
         {live && (
           <p className="arena-hint" style={{ margin: "0 auto" }}>
-            Speak when you have a point. If you talk over a persona they stop, and it counts as an
-            interruption.
+            {room.typing
+              ? "Type when you have a point. It goes in when the current speaker finishes — typing never interrupts anyone."
+              : "Speak when you have a point. If you talk over a persona they stop, and it counts as an interruption."}{" "}
+            Real GDs have no hand-raise; use it to practise, then try coming in on your own.
           </p>
         )}
         {room.captions.length > 0 && (

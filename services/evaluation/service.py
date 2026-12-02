@@ -17,9 +17,13 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from services.ai_platform import skill_graph as platform_skill_graph
+from services.ai_platform.bridge import platform_subject
+from services.auth import repository as auth_repo
 from services.common.config import settings
 from services.common.contracts import (
     EvaluationArtifacts,
@@ -38,12 +42,19 @@ from services.evaluation import repository as repo
 from services.evaluation.agents.definitions import select_agents
 from services.evaluation.aggregator import aggregate_session, normalise_weights
 from services.evaluation.graph import run_graph
+from services.evaluation.group_synthesis import synthesise_group
 from services.evaluation.models import AgentOutput, CandidateScore, EvaluationJob, Report
-from services.evaluation.report import build_candidate_report, build_group_report
+from services.evaluation.report import (
+    build_candidate_report,
+    build_group_report,
+    entry_moments,
+)
 from services.evaluation.supervisor import run as run_supervisor
 from services.evaluation.synthesis import synthesise
 from services.evaluation.tools import TurnRecord
+from services.llm import QuotaExhausted, allowance_back_in
 from services.metrics import service as metrics_service
+from services.metrics.discourse import build_discourse_graph
 from services.notifications.models import NotificationKind
 from services.notifications.service import notify
 from services.observer import service as observer_service
@@ -165,6 +176,7 @@ async def _orchestrate(
                         score.weights or weights,
                         metrics.per_candidate[label],
                         topic,
+                        segments,
                     )
                     for label, score in scores.items()
                 )
@@ -292,6 +304,12 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     job.started_at = job.started_at or gd.ended_at
     # A retry must not blend old and new agent verdicts (design §39).
     await repo.clear_agent_outputs(session, job.id)
+    # No write transaction may stay open across model calls: on SQLite it locks
+    # out every other writer for as long as the evaluation runs, which on a
+    # rate-limited free tier is minutes. So the job's progress is committed at
+    # each step that precedes a model call — which also lets a student see the
+    # job as preparing or running instead of a 404.
+    await session.commit()
 
     # 1. Finalise the inputs (design §18): transcript, rolling state, metrics.
     await observer_service.process_pending_chunks(session, gd, up_to_end=True)
@@ -301,6 +319,11 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     participants = await session_repo.list_active_participants(session, gd.id)
     labels = [p.candidate_label for p in participants]
     names = {p.candidate_label: p.display_name for p in participants}
+    # Who said each line, by name — the AI personas too, for the entry moments.
+    speaker_names = {
+        **{p["label"]: p["name"] for p in (gd.personas or []) if "label" in p},
+        **names,
+    }
     user_ids = {p.candidate_label: p.user_id for p in participants}
 
     if not labels:
@@ -315,6 +338,7 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     #    aggregate, synthesise. LangGraph runs this as a state graph; the
     #    `native` engine is the same stages driven by plain asyncio.
     await _set_job_state(session, job, EvaluationState.RUNNING)
+    await session.commit()
     outcome = await _orchestrate(
         gd,
         labels,
@@ -334,6 +358,10 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     if outcome.failures:
         await _set_job_state(session, job, EvaluationState.WAITING_FOR_AGENT)
     if not any(outcome.outputs_by_candidate.values()):
+        # Every agent failed because the model allowance is spent: say so, and when
+        # it is back, so the worker can run this job again then (not a bug report).
+        if (back_in := allowance_back_in()) is not None:
+            raise QuotaExhausted(back_in)
         raise RuntimeError(
             f"every evaluator agent failed ({len(outcome.failures)} calls); "
             "job cannot aggregate"
@@ -384,6 +412,10 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
                     ),
                     "interruption_penalty": score.penalty,
                     "interruption_times": score.interruption_times,
+                    # An evaluator that did not return a result leaves a dimension out; history keeps such a
+                    # score out of the average (it is built from fewer dimensions than the rubric asks for).
+                    "missing_dimensions": score.missing_dimensions,
+                    "review_reasons": score.review_reasons,
                 },
             ),
         )
@@ -404,6 +436,8 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
             outputs=outcome.outputs_by_candidate.get(label, []),
             metrics=metrics.per_candidate[label],
             synthesis=syntheses[label].to_dict() if label in syntheses else {},
+            moments=entry_moments(segments, label, names.get(label, label), speaker_names),
+            segments=segments,
         )
         await repo.add_report(
             session,
@@ -418,6 +452,14 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
 
     group = build_group_report(str(gd.id), gd.topic, scores, metrics, state)
     body = group.to_dict()
+    body["discourse_graph"] = build_discourse_graph(segments, set(metrics.per_candidate))
+    # Who each label is, AI panelists included, so the domination index and the
+    # discourse graph can name people rather than show "P2".
+    body["names"] = speaker_names
+    # The group report agent writes the narrative; every figure in `body` stays computed.
+    narrative = await synthesise_group(gd.topic, scores, names, metrics, state, syntheses)
+    if narrative:
+        body["narrative"] = narrative
     if outcome.conflicts:
         # Surfaced rather than resolved — a human reviewer needs to see it.
         body["agent_conflicts"] = outcome.conflicts
@@ -480,7 +522,26 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
             "engine": settings.evaluation_engine,
         },
     )
+    # The platform's skill graph (M04) hears about it: after a commit, so no
+    # write transaction is held across the calls, and never at the report's cost.
+    if settings.platform_bridge:
+        subjects = await _platform_subjects(session, user_ids)
+        await session.commit()
+        await platform_skill_graph.send_results(str(gd.id), scores, segments, subjects)
     return job
+
+
+async def _platform_subjects(
+    session: AsyncSession, user_ids: dict[str, uuid.UUID | None]
+) -> dict[str, str]:
+    """Candidate label -> platform subject, for candidates who came from the platform."""
+    subjects: dict[str, str] = {}
+    for label, user_id in user_ids.items():
+        user = await auth_repo.get_user_by_id(session, user_id) if user_id else None
+        subject = platform_subject(user.email) if user else None
+        if subject:
+            subjects[label] = subject
+    return subjects
 
 
 async def _increment_sessions_completed(session: AsyncSession, user_ids: list) -> None:
@@ -494,9 +555,16 @@ async def _increment_sessions_completed(session: AsyncSession, user_ids: list) -
     await session.flush()
 
 
-async def fail_job(session: AsyncSession, job: EvaluationJob, error: str) -> EvaluationJob:
-    """Mark a job failed. The session stays EVALUATING so it can be retried."""
+async def fail_job(
+    session: AsyncSession, job: EvaluationJob, error: str, *, retry_after: datetime | None = None
+) -> EvaluationJob:
+    """Mark a job failed. The session stays EVALUATING so it can be retried.
+
+    `retry_after`: the job failed only for want of model allowance, and the
+    worker runs it again from then (`worker.sweep`).
+    """
     job.error = error[:2000]
+    job.retry_after = retry_after
     job.state = str(transition_evaluation(EvaluationState(job.state), EvaluationState.FAILED))
     await session.flush()
     logger.error(

@@ -23,8 +23,10 @@ class Settings(BaseSettings):
     app_env: str = "local"
     log_level: str = "INFO"
     api_host: str = "127.0.0.1"
-    api_port: int = 8000
-    frontend_origin: str = "http://localhost:3000"
+    # PORTS.txt: M14 is API 8114, web 5214, on its own and on the platform alike.
+    # 8000 is the platform gateway's, and 3000 is on PORTS.txt's do-not-use list.
+    api_port: int = 8114
+    frontend_origin: str = "http://localhost:5214"
 
     # bcrypt work factor. 12 is the production-grade default; the test suite
     # drops it so a run that registers dozens of users stays fast.
@@ -61,9 +63,12 @@ class Settings(BaseSettings):
     object_store: str = "filesystem"
 
     # --- Speech (FR-13) ---
-    # auto | elevenlabs | whisper | stub. `auto` prefers ElevenLabs Scribe when a
-    # key is set, then Whisper, then the stub.
+    # auto | elevenlabs | openai | whisper | stub. `auto` prefers ElevenLabs Scribe
+    # when a key is set, then Whisper, then the stub. `openai` is any
+    # OpenAI-compatible /audio/transcriptions on OPENAI_BASE_URL with the LLM key
+    # (Groq serves Whisper there: OPENAI_STT_MODEL=whisper-large-v3-turbo).
     stt_provider: str = "auto"
+    openai_stt_model: str = "whisper-1"
     whisper_model: str = "base"
     # auto | cpu | cuda. `auto` tries the GPU and falls back to the CPU if CUDA is unusable.
     whisper_device: str = "auto"
@@ -78,7 +83,8 @@ class Settings(BaseSettings):
     # Per-persona voice overrides as JSON, e.g. {"bhavana": "<voice_id>"}.
     persona_voices: dict[str, str] = Field(default_factory=dict)
     elevenlabs_stt_model: str = "scribe_v1"
-    # auto | elevenlabs | stub
+    # auto | elevenlabs | edge | stub. `auto` uses ElevenLabs when a key is set, else the
+    # browser voices; `edge` is the free Microsoft Edge neural voices (no key).
     tts_provider: str = "auto"
 
     # --- LLM layer (design §54) ---
@@ -90,17 +96,35 @@ class Settings(BaseSettings):
     # OPENAI_API_KEY into .env should not have to discover a second name.
     llm_api_key: str = ""
     openai_api_key: str = ""
+    # Any OpenAI-compatible endpoint (Groq, Gemini, OpenRouter, Ollama...). Empty = OpenAI.
+    openai_base_url: str = ""
     anthropic_api_key: str = ""
     # Faster model for the practice personas' short spoken lines (empty = LLM_MODEL).
     persona_llm_model: str = ""
-    # Any OpenAI-compatible endpoint (Gemini, Groq, ...). The personas may use a
-    # different vendor from evaluation: empty = the main endpoint and key.
-    openai_base_url: str = ""
+    # The personas may live on a vendor of their own (abhinav, arena-fast): empty = the
+    # main endpoint and key.
     persona_llm_base_url: str = ""
     persona_llm_api_key: str = ""
+    # Reasoning effort for models that think before answering (gpt-oss on Groq).
+    # Without it they spend the whole token cap thinking and return nothing, so a
+    # 150-token persona line comes back empty. low | medium | high.
+    llm_reasoning_effort: str = "low"
+    # Models to move to while one is rate-limited, comma-separated (same endpoint and
+    # key; each model has its own per-minute bucket). e.g. openai/gpt-oss-20b.
+    llm_fallback_models: str = ""
+    # --- The AI Interviewer platform (M14) ---
+    # Sign in with the platform's session, and send results to its skill graph.
+    # Off by default: the platform's launcher turns it on (PLATFORM_BRIDGE=1).
+    platform_bridge: bool = False
+    # The skill graph (M04), which records GD results as evidence.
+    m04_url: str = "http://127.0.0.1:8104"
     llm_max_tokens: int = 2048
     llm_timeout_seconds: float = 60.0
     llm_max_retries: int = 3
+    # Max LLM requests in flight at once; 0 = unlimited. Set 1-2 on small free tiers.
+    llm_max_concurrency: int = 0
+    # Give simulated (AI) participants spoken voices when a TTS provider can make audio.
+    sim_voices: bool = True
 
     # --- Orchestration engine ---
     # langgraph | native. `langgraph` runs the evaluation workflow as a

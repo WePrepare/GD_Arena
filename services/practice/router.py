@@ -11,10 +11,11 @@ tracked turns.
 import json
 import logging
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from services.auth import repository as auth_repo
@@ -30,7 +31,8 @@ from services.session import repository as session_repo
 from services.session import service as session_service
 from services.session.models import Difficulty, GDType
 from services.session.schemas import SessionCreate, SessionOut
-from services.speech.tts import get_tts_provider
+from services.speech.service import get_transcript
+from services.speech.tts import TTSError, get_tts_provider
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +60,33 @@ class PracticeCreate(BaseModel):
     difficulty: Difficulty = Difficulty.INTERMEDIATE
     duration_seconds: int = Field(default=300, ge=60, le=1800)
     preparation_seconds: int = Field(default=20, ge=0, le=300)
-    personas: list[PersonaChoice] = Field(min_length=1, max_length=4)
+    personas: list[PersonaChoice] = Field(min_length=1, max_length=5)
+    # FR-14.2. "open" is a plain topic; "for_against" gives the student a side and
+    # splits the panel; "case" discusses a short case the student pastes in.
+    format: Literal["open", "for_against", "case"] = "open"
+    student_side: Literal["for", "against"] | None = None
+    case_brief: str | None = Field(default=None, max_length=1500)
+
+    @model_validator(mode="after")
+    def check_format(self) -> "PracticeCreate":
+        if self.format == "for_against" and self.student_side is None:
+            raise ValueError("a for/against discussion needs a side for the student")
+        if self.format == "case" and len((self.case_brief or "").strip()) < 20:
+            raise ValueError("a case discussion needs a case of at least 20 characters")
+        if len(self.framed_topic()) > 2000:
+            raise ValueError("the topic and case together are too long (2000 characters at most)")
+        return self
+
+    def framed_topic(self) -> str:
+        """The topic as the room and the report will see it, with the format spelled out."""
+        if self.format == "for_against":
+            # Third person, because the panel reads it too: "You argue FOR" beside a
+            # persona's own "You OPPOSE" told that persona both (Day 5 review).
+            side = "FOR" if self.student_side == "for" else "AGAINST"
+            return f"{self.topic.strip()} (For/against: the student argues {side} the motion.)"
+        if self.format == "case":
+            return f"{self.topic.strip()}\n\nCase: {(self.case_brief or '').strip()}"
+        return self.topic
 
 
 @router.get("/api/v1/practice/personas")
@@ -73,14 +101,17 @@ async def list_personas(user: CurrentUser) -> dict:
 @router.post("/api/v1/practice", response_model=SessionOut, status_code=status.HTTP_201_CREATED)
 async def create_practice(payload: PracticeCreate, db: SessionDep, user: CurrentUser) -> SessionOut:
     try:
-        personas = resolve_personas([p.model_dump(exclude_none=True) for p in payload.personas])
+        personas = resolve_personas(
+            [p.model_dump(exclude_none=True) for p in payload.personas],
+            student_side=payload.student_side if payload.format == "for_against" else None,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     gd = await session_service.create_session(
         db,
         user,
         SessionCreate(
-            topic=payload.topic,
+            topic=payload.framed_topic(),
             gd_type=payload.gd_type,
             difficulty=payload.difficulty,
             min_participants=1,
@@ -93,6 +124,42 @@ async def create_practice(payload: PracticeCreate, db: SessionDep, user: Current
         ),
     )
     return SessionOut.model_validate(gd)
+
+
+@router.get("/api/v1/practice/{session_id}/moment-audio")
+async def moment_audio(
+    session_id: uuid.UUID,
+    db: SessionDep,
+    user: CurrentUser,
+    seconds: Annotated[float, Query(ge=0)],
+) -> Response:
+    """Replay one line of a finished practice discussion, in its speaker's voice (FR-14.17).
+
+    The debrief's missed-entry moments name a time; this speaks the line said then, so
+    the student hears the invitation they let go by. Only the student who sat the
+    session can ask. A line is found by its start time, within a second. When the
+    provider makes no audio (the stub) the text comes back as JSON and the browser
+    speaks it itself, as it does in the room.
+    """
+    gd = await session_repo.get_session_by_id(db, session_id)
+    if gd is None or gd.mode != "solo" or gd.host_id != user.id:
+        raise HTTPException(status_code=404, detail="no such practice session")
+    segments = await get_transcript(db, session_id)
+    line = next((s for s in segments if abs(float(s.start) - seconds) <= 1.0), None)
+    if line is None:
+        raise HTTPException(status_code=404, detail="no line at that time")
+    persona = next((p for p in (gd.personas or []) if p.get("label") == line.candidate_id), None)
+    if persona is None:
+        # The student's own words are not synthesised: only the panel's voices are.
+        raise HTTPException(status_code=404, detail="that line was not spoken by the panel")
+    tts = get_tts_provider()
+    if not tts.produces_audio:
+        return JSONResponse({"text": line.text, "speaker": persona["name"], "audio": False})
+    try:
+        audio = b"".join([chunk async for chunk in tts.stream(line.text, persona["voice_id"])])
+    except TTSError as exc:
+        raise HTTPException(status_code=502, detail="the voice service is unavailable") from exc
+    return Response(content=audio, media_type="audio/mpeg")
 
 
 @router.websocket("/ws/practice/{session_id}")
@@ -150,6 +217,9 @@ async def practice_socket(
 
     room = PracticeRoom(factory, session_id, user.full_name, send_json, send_bytes)
     await room.load()
+    # A reconnect into a running discussion: the page is told what was already said.
+    snapshot["transcript"] = room.restored[-40:]
+    snapshot["floor"] = {label: round(seconds, 2) for label, seconds in room.floor.items()}
     await send_json(server_frame(ServerEvent.PRACTICE_READY, str(session_id), snapshot))
     # Reconnecting into a running session resumes the conversation loop.
     if snapshot["session_state"] in {"STARTING", "LIVE"}:
@@ -165,10 +235,17 @@ async def practice_socket(
                     await room.on_audio(message["bytes"])
                     continue
                 try:
-                    event = str(json.loads(message.get("text") or "{}").get("type", ""))
+                    data = json.loads(message.get("text") or "{}")
+                    event = str(data.get("type", "")) if isinstance(data, dict) else ""
                 except ValueError:
                     continue
-                if event == "START":
+                if event == "TEXT":
+                    # FR-14.19: a typed turn. Queued, so a wait for a line in progress
+                    # never holds up this loop (which also carries PLAYBACK_ENDED).
+                    room.submit_text(str(data.get("text", "")))
+                elif event == "RAISE_HAND":
+                    await room.on_raise_hand()
+                elif event == "START":
                     try:
                         await room.start_session(user)
                     except DomainError as exc:
