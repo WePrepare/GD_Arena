@@ -230,31 +230,43 @@ async def practice_socket(
             message = await websocket.receive()
             if message.get("type") == "websocket.disconnect":
                 break
-            if message.get("bytes") is not None:
-                await room.on_audio(message["bytes"])
-                continue
             try:
-                data = json.loads(message.get("text") or "{}")
-                event = str(data.get("type", "")) if isinstance(data, dict) else ""
-            except ValueError:
-                continue
-            if event == "TEXT":
-                # FR-14.19: a typed turn. Queued, so a wait for a line in progress
-                # never holds up this loop (which also carries PLAYBACK_ENDED).
-                room.submit_text(str(data.get("text", "")))
-            elif event == "RAISE_HAND":
-                await room.on_raise_hand()
-            elif event == "START":
+                if message.get("bytes") is not None:
+                    await room.on_audio(message["bytes"])
+                    continue
                 try:
-                    await room.start_session(user)
-                except DomainError as exc:
-                    await send_json(error_frame(str(session_id), exc.code, exc.message))
-            elif event == "UTTERANCE_START":
-                await room.on_utterance_start()
-            elif event == "UTTERANCE_END":
-                await room.on_utterance_end()
-            elif event == "PLAYBACK_ENDED":
-                room.on_playback_ended()
+                    data = json.loads(message.get("text") or "{}")
+                    event = str(data.get("type", "")) if isinstance(data, dict) else ""
+                except ValueError:
+                    continue
+                if event == "TEXT":
+                    # FR-14.19: a typed turn. Queued, so a wait for a line in progress
+                    # never holds up this loop (which also carries PLAYBACK_ENDED).
+                    room.submit_text(str(data.get("text", "")))
+                elif event == "RAISE_HAND":
+                    await room.on_raise_hand()
+                elif event == "START":
+                    try:
+                        await room.start_session(user)
+                    except DomainError as exc:
+                        await send_json(error_frame(str(session_id), exc.code, exc.message))
+                elif event == "UTTERANCE_START":
+                    await room.on_utterance_start()
+                elif event == "UTTERANCE_END":
+                    await room.on_utterance_end()
+                elif event == "PLAYBACK_ENDED":
+                    room.on_playback_ended()
+            except WebSocketDisconnect:
+                raise
+            except Exception:
+                # One failed message (e.g. a database error) must not end the whole
+                # practice session: tell the browser, drop that message, keep the room alive.
+                logger.exception("practice message failed", extra={"session_id": str(session_id)})
+                await send_json(
+                    error_frame(
+                        str(session_id), "message_failed", "That message could not be processed."
+                    )
+                )
     except WebSocketDisconnect:
         pass
     except Exception:  # pragma: no cover - defensive

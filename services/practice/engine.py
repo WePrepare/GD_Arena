@@ -20,6 +20,7 @@ Add persona barge-in when a persona's `eagerness` should override waiting.
 """
 
 import asyncio
+import difflib
 import logging
 import random
 import re
@@ -173,6 +174,8 @@ class PracticeRoom:
         self.playback_done = asyncio.Event()  # the browser finished playing the line
         # Someone (student or persona) has already wrapped the discussion up.
         self.concluded = False
+        # A persona just put a question to another persona by name; that one answers next.
+        self.pending_address: str | None = None
 
         # The panel's bookkeeping (panel.py): who runs the room, whose turn it is,
         # how much of the talk each voice has held, and any turn owed next.
@@ -361,7 +364,7 @@ class PracticeRoom:
 
         self.stt_pending += 1
         try:
-            transcription = await get_stt_provider().transcribe(blob)
+            transcription = await get_stt_provider().transcribe(blob, hint=self._stt_hint())
         except Exception as exc:  # STT vendor/runtime failure must not kill the room
             logger.warning("practice STT failed", extra={"error": str(exc)})
             await self._send_json(
@@ -490,11 +493,31 @@ class PracticeRoom:
 
     # --------------------------------------------------------- persona's turn
 
-    def _addressed(self, text: str) -> str | None:
+    def _stt_hint(self) -> str:
+        """Names the speech recogniser should spell right: the student's and the panel's."""
+        names = [self.student_name, *(p["name"] for p in self.personas.values())]
+        return "Group discussion. " + ", ".join(n for n in names if n) + "."
+
+    def _addressed(self, text: str, exclude: str | None = None) -> str | None:
+        """The persona a line is speaking to, by name (None if nobody is named).
+
+        Exact whole-word match first; then a close spelling (>= 0.8 similarity, same
+        first letter, 4+ letters), because speech recognition often bends names
+        ("Bhavna", "Citra"). `exclude` stops a persona from addressing themselves.
+        """
         lowered = text.lower()
         for label, persona in self.personas.items():
+            if label == exclude:
+                continue
             if re.search(rf"\b{re.escape(persona['name'].lower())}\b", lowered):
                 return label
+        for word in re.findall(r"[a-z]{4,}", lowered):
+            for label, persona in self.personas.items():
+                name = persona["name"].lower()
+                if label == exclude or len(name) < 4 or word[0] != name[0]:
+                    continue
+                if difflib.SequenceMatcher(None, word, name).ratio() >= 0.8:
+                    return label
         return None
 
     def _note_turn(self, label: str, start: float, end: float, text: str) -> None:
@@ -573,6 +596,10 @@ class PracticeRoom:
         early: asyncio.Task[Line] | None = None
         try:
             when = await self._timing()
+            if addressed is None and self.pending_address:
+                # The student named nobody; the persona who was just asked answers.
+                addressed = self.pending_address
+            self.pending_address = None
             if when is not None and when.phase != clock.OVER:
                 first = self._first_turn(addressed, opening, when)
                 if first[0] is not None and not self.user_active:
@@ -602,7 +629,13 @@ class PracticeRoom:
                 elif turn == 0:
                     label, cue, target = self._first_turn(addressed, opening, when)
                 else:
-                    label, cue, target = self._choose(None, when.converging)
+                    # A persona who was asked a question by name answers it, unless a
+                    # turn is already owed; otherwise the next speaker is picked.
+                    if self.pending_address and not self.forced:
+                        label, cue, target = self.pending_address, None, ""
+                    else:
+                        label, cue, target = self._choose(None, when.converging)
+                    self.pending_address = None
                 if label is None or self.user_active:
                     return
                 cut = await self._persona_turn(label, cue, target, ready)
@@ -610,7 +643,7 @@ class PracticeRoom:
                     return  # after an invitation the floor is the student's
                 if self.forced:
                     continue  # a turn is owed (the persona a redirect named): take it now
-                if random.random() > CHAIN_PROBABILITY:
+                if self.pending_address is None and random.random() > CHAIN_PROBABILITY:
                     return
                 await asyncio.sleep(0.6)
         except asyncio.CancelledError:
@@ -699,6 +732,17 @@ class PracticeRoom:
             "\n".join(f"{who}: {text}" for who, text in self.lines[-HISTORY_LINES:])
             or "(nobody has spoken yet)"
         )
+        # The student's own earlier points, kept even after they scroll out of the
+        # 16-line window, so "going back to my point from earlier" can be answered.
+        said = [text for who, text in self.lines if who == self.student_name]
+        earlier = said[:-3][-6:]
+        if earlier:
+            history = (
+                f"Earlier points {self.student_name} made (still on the table):\n"
+                + "\n".join(f"- {t[:240]}" for t in earlier)
+                + "\n\n"
+                + history
+            )
         async with self.factory() as db:
             gd = await session_service.require_session(db, self.session_id)
             topic = gd.topic
@@ -907,6 +951,7 @@ class PracticeRoom:
         if line.is_conclusion:
             self.concluded = True
         self.lines.append((persona["name"], text))
+        self.pending_address = self._addressed(text, exclude=label)
         self.last_speaker = label
         self.last_activity = time.monotonic()
         self._note_turn(label, start, end, text)

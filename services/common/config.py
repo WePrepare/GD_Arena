@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     stt_provider: str = "auto"
     openai_stt_model: str = "whisper-1"
     whisper_model: str = "base"
+    # auto | cpu | cuda. `auto` tries the GPU and falls back to the CPU if CUDA is unusable.
+    whisper_device: str = "auto"
+    whisper_compute_type: str = "default"
 
     # --- ElevenLabs (practice mode voice) ---
     # Cloud vendor, kept behind the STT/TTS interfaces. Empty key = offline
