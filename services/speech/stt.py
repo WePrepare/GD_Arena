@@ -53,7 +53,9 @@ class STTProvider(Protocol):
 
     name: str
 
-    async def transcribe(self, audio: bytes, *, language: str | None = None) -> Transcription: ...
+    async def transcribe(
+        self, audio: bytes, *, language: str | None = None, hint: str | None = None
+    ) -> Transcription: ...
 
 
 class StubSTT:
@@ -80,7 +82,9 @@ class StubSTT:
     def __init__(self, chunk_seconds: float = 30.0) -> None:
         self._chunk_seconds = chunk_seconds
 
-    async def transcribe(self, audio: bytes, *, language: str | None = None) -> Transcription:
+    async def transcribe(
+        self, audio: bytes, *, language: str | None = None, hint: str | None = None
+    ) -> Transcription:
         digest = hashlib.sha256(audio).digest()
         count = 1 + digest[0] % 3
         utterances = []
@@ -113,7 +117,9 @@ class ElevenLabsSTT:
         self._model = model
         self._base = base_url.rstrip("/")
 
-    async def transcribe(self, audio: bytes, *, language: str | None = None) -> Transcription:
+    async def transcribe(
+        self, audio: bytes, *, language: str | None = None, hint: str | None = None
+    ) -> Transcription:
         import httpx
 
         data = {"model_id": self._model}
@@ -141,6 +147,11 @@ class ElevenLabsSTT:
             utterances=[Utterance(start=0.0, end=end, text=text, confidence=0.9)],
             language=body.get("language_code") or "en",
         )
+
+
+def _is_cuda_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(word in text for word in ("cublas", "cudnn", "cuda", "dll", ".so"))
 
 
 class WhisperSTT:
@@ -184,12 +195,12 @@ class WhisperSTT:
                     )
         return self._model
 
-    async def transcribe(self, audio: bytes, *, language: str | None = None) -> Transcription:
+    async def transcribe(
+        self, audio: bytes, *, language: str | None = None, hint: str | None = None
+    ) -> Transcription:
         import io
 
-        model = await self._get_model()
-
-        def _run() -> Transcription:
+        def _run(model) -> Transcription:
             segments, info = model.transcribe(
                 io.BytesIO(audio),
                 language=language,
@@ -197,6 +208,9 @@ class WhisperSTT:
                 # clock windows and are often mostly quiet for a given speaker.
                 vad_filter=True,
                 beam_size=5,
+                # Names the speaker is likely to say (the panelists'), so "Bhavana"
+                # is not heard as "Bobna". Whisper treats this as prior context.
+                initial_prompt=hint or None,
             )
             utterances = [
                 Utterance(
@@ -212,7 +226,21 @@ class WhisperSTT:
             ]
             return Transcription(utterances=utterances, language=info.language or "en")
 
-        return await asyncio.to_thread(_run)
+        model = await self._get_model()
+        try:
+            return await asyncio.to_thread(_run, model)
+        except RuntimeError as exc:
+            # `device=auto` picks the GPU whenever CTranslate2 sees CUDA, but the CUDA
+            # runtime libraries (e.g. cublas64_12.dll) are often missing. Fall back to
+            # the CPU once, for good, instead of failing every utterance.
+            if self._device == "cpu" or not _is_cuda_error(exc):
+                raise
+            logger.warning(
+                "whisper GPU unavailable, falling back to CPU", extra={"error": str(exc)}
+            )
+            self._device, self._compute_type, self._model = "cpu", "int8", None
+            model = await self._get_model()
+            return await asyncio.to_thread(_run, model)
 
 
 def _logprob_to_confidence(avg_logprob: float) -> float:
@@ -247,12 +275,20 @@ def get_stt_provider() -> STTProvider:
     elif choice == "stub":
         _provider = StubSTT()
     elif choice == "whisper":
-        _provider = WhisperSTT(model_size=settings.whisper_model)
+        _provider = WhisperSTT(
+            model_size=settings.whisper_model,
+            device=settings.whisper_device,
+            compute_type=settings.whisper_compute_type,
+        )
     else:
         try:
             import faster_whisper  # noqa: F401
 
-            _provider = WhisperSTT(model_size=settings.whisper_model)
+            _provider = WhisperSTT(
+                model_size=settings.whisper_model,
+                device=settings.whisper_device,
+                compute_type=settings.whisper_compute_type,
+            )
         except ImportError:
             logger.warning(
                 "faster-whisper is not installed; falling back to the stub STT provider. "

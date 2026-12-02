@@ -54,7 +54,7 @@ services:
       - ./livekit.yaml:/etc/livekit.yaml:ro
 
   minio:
-    image: minio/minio:RELEASE.2024-09-13T20-26-02Z
+    image: cgr.dev/chainguard/minio:latest  # minio/minio was removed from Docker Hub
     container_name: gd-minio
     restart: unless-stopped
     command: ["server", "/data", "--console-address", ":9001"]
@@ -67,10 +67,7 @@ services:
     volumes:
       - minio_data:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
+      disable: true   # chainguard image has no mc/shell
 
   prometheus:
     image: prom/prometheus:v2.54.1

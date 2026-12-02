@@ -20,6 +20,7 @@ Add persona barge-in when a persona's `eagerness` should override waiting.
 """
 
 import asyncio
+import difflib
 import logging
 import random
 import re
@@ -78,6 +79,21 @@ PERSONA_MAX_TOKENS = 120
 HISTORY_LINES = 10
 # What a persona answers to stay quiet.
 SILENT = "[SILENT]"
+# Behaviour rules added to every persona prompt (found by the 2026-11-05 live test).
+RULES = (
+    "Ground rules:\n"
+    "- Never invent evidence. Do not name a specific study, report, company or exact "
+    "percentage as fact. Argue from reasoning and rough, hedged claims ('many studies "
+    "suggest', 'in my experience'), or ask someone else for their evidence.\n"
+    "- If the student asks you a question, answer that question first, using their own "
+    "words and details (a number, a name, a term they coined).\n"
+    "- If the student raises an unusual or unexpected angle, engage with it on its merits "
+    "first: say what is interesting or doubtful about it. Only call something off-topic "
+    "if it has nothing to do with the topic.\n"
+    "- If you ask another panelist a question, ask them by name and wait for their answer; "
+    "do not answer your own question.\n"
+    "- Do not repeat a point, statistic or phrase already used in the discussion."
+)
 
 LINE_SCHEMA = {
     "type": "object",
@@ -141,6 +157,8 @@ class PracticeRoom:
         self.playback_done = asyncio.Event()  # the browser finished playing the line
         # Someone (student or persona) has already wrapped the discussion up.
         self.concluded = False
+        # A persona just put a question to another persona by name; that one answers next.
+        self.pending_address: str | None = None
 
     # ------------------------------------------------------------------ setup
 
@@ -247,7 +265,7 @@ class PracticeRoom:
 
         self.stt_pending += 1
         try:
-            transcription = await get_stt_provider().transcribe(blob)
+            transcription = await get_stt_provider().transcribe(blob, hint=self._stt_hint())
         except Exception as exc:  # STT vendor/runtime failure must not kill the room
             logger.warning("practice STT failed", extra={"error": str(exc)})
             await self._send_json(
@@ -305,11 +323,31 @@ class PracticeRoom:
 
     # --------------------------------------------------------- persona's turn
 
-    def _addressed(self, text: str) -> str | None:
+    def _stt_hint(self) -> str:
+        """Names the speech recogniser should spell right: the student's and the panel's."""
+        names = [self.student_name, *(p["name"] for p in self.personas.values())]
+        return "Group discussion. " + ", ".join(n for n in names if n) + "."
+
+    def _addressed(self, text: str, exclude: str | None = None) -> str | None:
+        """The persona a line is speaking to, by name (None if nobody is named).
+
+        Exact whole-word match first; then a close spelling (>= 0.8 similarity, same
+        first letter, 4+ letters), because speech recognition often bends names
+        ("Bhavna", "Citra"). `exclude` stops a persona from addressing themselves.
+        """
         lowered = text.lower()
         for label, persona in self.personas.items():
+            if label == exclude:
+                continue
             if re.search(rf"\b{re.escape(persona['name'].lower())}\b", lowered):
                 return label
+        for word in re.findall(r"[a-z]{4,}", lowered):
+            for label, persona in self.personas.items():
+                name = persona["name"].lower()
+                if label == exclude or len(name) < 4 or word[0] != name[0]:
+                    continue
+                if difflib.SequenceMatcher(None, word, name).ratio() >= 0.8:
+                    return label
         return None
 
     def _choose(self, addressed: str | None = None, converging: bool = False) -> str | None:
@@ -353,6 +391,10 @@ class PracticeRoom:
             # the model call overlaps the listen pause instead of following it. If the
             # student carries on, the early line is dropped unused.
             when = await self._timing()
+            if addressed is None and self.pending_address:
+                # The student named nobody; the persona who was just asked answers.
+                addressed = self.pending_address
+            self.pending_address = None
             first = self._choose(addressed, bool(when and when.converging))
             if first and when and when.phase != clock.OVER and not self.user_active:
                 early = asyncio.create_task(self._generate(self.personas[first], when))
@@ -367,11 +409,18 @@ class PracticeRoom:
                 if turn == 0 and first:
                     label, ready, early = first, early, None
                 else:
-                    label, ready = self._choose(None, when.converging), None
+                    # A persona who was asked a question by name answers it; otherwise
+                    # the next speaker is picked as before.
+                    label = self.pending_address or self._choose(None, when.converging)
+                    ready = None
+                    self.pending_address = None
                 if label is None or self.user_active:
                     return
                 cut = await self._persona_turn(label, ready)
-                if cut or self.user_active or self.concluded or random.random() > CHAIN_PROBABILITY:
+                asked = self.pending_address is not None
+                if cut or self.user_active or self.concluded:
+                    return
+                if not asked and random.random() > CHAIN_PROBABILITY:
                     return
                 await asyncio.sleep(0.6)
         except asyncio.CancelledError:
@@ -431,6 +480,17 @@ class PracticeRoom:
             "\n".join(f"{who}: {text}" for who, text in self.lines[-16:])
             or "(nobody has spoken yet)"
         )
+        # The student's own earlier points, kept even after they scroll out of the
+        # 16-line window, so "going back to my point from earlier" can be answered.
+        said = [text for who, text in self.lines if who == self.student_name]
+        earlier = said[:-3][-6:]
+        if earlier:
+            history = (
+                f"Earlier points {self.student_name} made (still on the table):\n"
+                + "\n".join(f"- {t[:240]}" for t in earlier)
+                + "\n\n"
+                + history
+            )
         async with self.factory() as db:
             gd = await session_service.require_session(db, self.session_id)
             topic = gd.topic
@@ -443,6 +503,8 @@ class PracticeRoom:
             "what was just said. If the student has not spoken yet, open with a clear point of "
             "view. Stay aware of the clock: you may mention time naturally (for example 'we are "
             "running short') but never contradict it.\n\n"
+            + RULES
+            + "\n\n"
             + clock.guidance(when, self.concluded)
             + f"\n\nReply with ONLY the words you say aloud. To stay silent, reply {SILENT}."
         )
@@ -596,6 +658,7 @@ class PracticeRoom:
         if line.is_conclusion:
             self.concluded = True
         self.lines.append((persona["name"], text))
+        self.pending_address = self._addressed(text, exclude=label)
         self.last_speaker = label
         self.last_activity = time.monotonic()
         await self._send_json(

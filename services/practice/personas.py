@@ -34,8 +34,8 @@ PRESETS: dict[str, Persona] = {
             "arjun",
             "Arjun",
             "The analyst",
-            "Data-driven and precise. Backs every point with a number, a study or a "
-            "concrete example, and asks others for their evidence.",
+            "Data-driven and precise. Reasons from magnitudes and concrete examples, never "
+            "quotes a specific study or exact figure, and asks others for their evidence.",
             "cjVigY5qzO86Huf0OWal",  # Eric: smooth, trustworthy
         ),
         Persona(

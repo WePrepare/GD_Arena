@@ -22,6 +22,10 @@ def build_engine(url: str | None = None) -> AsyncEngine:
     kwargs: dict = {"echo": False, "future": True}
     if not target.startswith("sqlite"):
         kwargs.update(pool_pre_ping=True, pool_size=10, max_overflow=20)
+    else:
+        # Several writers (persona turn, observer loop, student turn) share one file:
+        # wait for the lock instead of failing at once with "database is locked".
+        kwargs["connect_args"] = {"timeout": 30}
     return create_async_engine(target, **kwargs)
 
 

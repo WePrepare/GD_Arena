@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     # key is set, then Whisper, then the stub.
     stt_provider: str = "auto"
     whisper_model: str = "base"
+    # auto | cpu | cuda. `auto` tries the GPU and falls back to the CPU if CUDA is unusable.
+    whisper_device: str = "auto"
+    whisper_compute_type: str = "default"
 
     # --- ElevenLabs (practice mode voice) ---
     # Cloud vendor, kept behind the STT/TTS interfaces. Empty key = offline

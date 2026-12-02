@@ -33,6 +33,7 @@ from services.realtime.timer import run_ticker
 from services.realtime.ws import router as realtime_router
 from services.session.router import router as session_router
 from services.simulation import router as simulation_router
+from services.topics import router as topics_router
 from services.speech.router import router as speech_router
 
 logger = logging.getLogger(__name__)
@@ -121,3 +122,4 @@ app.include_router(notifications_router)
 app.include_router(realtime_router)
 app.include_router(simulation_router)
 app.include_router(practice_router)
+app.include_router(topics_router)
