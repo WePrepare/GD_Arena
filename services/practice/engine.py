@@ -48,34 +48,35 @@ ponytail: one in-process loop per socket, personas never interrupt the student.
 Add persona barge-in when a persona's `eagerness` should override waiting.
 """
 
-import asyncio  # tasks, events and sleeps that drive turn-taking
-import logging  # warn on STT/LLM/TTS failures
-import random  # randomised chaining and floor bids
-import re  # count words in an utterance
-import time  # monotonic clock for idle/silence tracking
-import uuid  # session id type
-from collections.abc import Awaitable, Callable  # callback types for sending to the browser
-from dataclasses import dataclass  # the Line container
+import asyncio
+import difflib
+import logging
+import random
+import re
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker  # DB session types
 
-from services.ai_platform.bridge import UNNAMED_STUDENT  # placeholder name for unnamed students
-from services.llm import LLMError, get_persona_llm_provider  # model that voices the personas
-from services.observability.context import trace_context  # tag the call for the trace
-from services.observability.recorder import chain, record, span  # latency and speech spans
-from services.practice import panel  # pure decisions: stances, bids, repeats, prompts
-from services.practice import timing as clock  # clock phases and time guidance
-from services.realtime.hub import hub  # broadcast to the room
-from services.realtime.protocol import ServerEvent, server_frame  # WebSocket event frames
-from services.realtime.timer import announce_discussion  # tell the room the discussion began
-from services.realtime.ws import broadcast_turns  # announce tracked turns
-from services.session import repository as session_repo  # load the session
-from services.session import service as session_service  # record speech/turns, clocks
-from services.session.models import GDSession  # session row type
-from services.session.state import SessionState  # LIVE checks
-from services.speech import service as speech_service  # persist transcript segments
-from services.speech.stt import get_stt_provider  # transcribe the student's audio
-from services.speech.tts import (  # speak persona lines
+from services.ai_platform.bridge import UNNAMED_STUDENT
+from services.llm import LLMError, QuotaExhausted, get_persona_llm_provider
+from services.observability.context import trace_context
+from services.observability.recorder import chain, record, span
+from services.practice import panel
+from services.practice import timing as clock
+from services.realtime.hub import hub
+from services.realtime.protocol import ServerEvent, server_frame
+from services.realtime.timer import announce_discussion
+from services.realtime.ws import broadcast_turns
+from services.session import repository as session_repo
+from services.session import service as session_service
+from services.session.models import GDSession
+from services.session.state import SessionState
+from services.speech import service as speech_service
+from services.speech.stt import get_stt_provider
+from services.speech.tts import (
     TTSError,
     estimate_seconds,
     get_tts_provider,
@@ -102,6 +103,8 @@ CUT_LINE_WAIT_STEPS = 50
 # 0.1 s steps) for a persona's line to finish — typing never cuts anyone off.
 MAX_TYPED_CHARS = 600
 TYPED_WAIT_STEPS = 300
+# The panel out of model allowance is said once a minute at most, not per persona.
+QUOTA_NOTICE_SECONDS = 60.0
 # Lines of the discussion each persona prompt carries. A persona line costs ~1.1K
 # tokens on Groq (measured 2026-10-19) against a free tier's 8K tokens a minute
 # per model; ten lines instead of sixteen saves ~15% with no loss of context.
@@ -151,6 +154,17 @@ SendJson = Callable[[dict], Awaitable[None]]
 SendBytes = Callable[[bytes], Awaitable[None]]
 
 
+def _discard(task: asyncio.Task | None) -> None:
+    """Cancel a task nobody will await; a failure it already had is read, so it
+    is not reported as never retrieved."""
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    elif not task.cancelled():
+        task.exception()
+
+
 class PracticeRoom:
     """The live conversation between one student and the AI personas."""
 
@@ -193,11 +207,16 @@ class PracticeRoom:
         self.user_active = False
         self.burst: asyncio.Task | None = None
         self.idle: asyncio.Task | None = None
+        self.warming: asyncio.Task | None = None  # the persona model's connection, opened early
         self.opened = False
+        # What was said before this room object existed (a reconnect): sent to the page so it can show it.
+        self.restored: list[dict] = []
         self.stt_pending = 0  # utterances still being transcribed
         self.playback_done = asyncio.Event()  # the browser finished playing the line
         # Someone (student or persona) has already wrapped the discussion up.
         self.concluded = False
+        # A persona just put a question to another persona by name; that one answers next.
+        self.pending_address: str | None = None
 
         # The panel's bookkeeping (panel.py): who runs the room, whose turn it is,
         # how much of the talk each voice has held, and any turn owed next.
@@ -214,6 +233,7 @@ class PracticeRoom:
         self.rng = random.Random()
         self.last_end = 0.0  # when the latest recorded turn ended
         self.hands = 0  # raised hands (EC-14.10: a distinct entry style)
+        self.quota_told_at = 0.0  # when the student was last told the panel is out
         self._tasks: set[asyncio.Task] = set()  # typed turns in flight
         self.time_checks: set[str] = set()  # moderator time checks already given
         self.reply_clock: float | None = None  # when the student last stopped (for latency)
@@ -228,7 +248,39 @@ class PracticeRoom:
             self.personas = {p["label"]: p for p in gd.personas}
             self.moderator = panel.pick_moderator(self.personas)
             self._started_at_gd = gd
-            return gd
+            await self._restore(db)
+        warm = getattr(get_persona_llm_provider(), "warm_up", None)
+        if warm is not None and self.warming is None:
+            self.warming = asyncio.create_task(warm(), name=f"practice-warm-{self.sid}")
+        return gd
+
+    async def _restore(self, db) -> None:
+        """A reconnect into a discussion already under way: the room object is new, the discussion is not.
+
+        Without this a returning student found an empty table, the moderator opened the discussion a second
+        time, and nobody remembered who had said what (found by the 2026-11-04 real-life test). The transcript is
+        already on disk (invariant 2), so the room's memory is read back from it: the lines, whose turn it was
+        and how much of the talk each voice has held.
+        """
+        segments = await speech_service.get_transcript(db, self.session_id)
+        if not segments:
+            return
+        names = {label: p["name"] for label, p in self.personas.items()}
+        names[STUDENT_LABEL] = self.student_name
+        for seg in sorted(segments, key=lambda s: s.start):
+            label = seg.candidate_id
+            self.lines.append((names.get(label, label), seg.text))
+            self.restored.append(
+                {"candidate_label": label, "name": names.get(label, label), "text": seg.text}
+            )
+            self._note_turn(label, seg.start, seg.end, seg.text)
+            self.last_speaker = label
+            self.last_text = seg.text
+            self.last_end = max(self.last_end, seg.end)
+            if label == STUDENT_LABEL:
+                self.student_spoke_at = time.monotonic()
+        self.opened = True  # the discussion was opened long ago: never open it again
+        self.last_activity = time.monotonic()
 
     async def start_session(self, user) -> None:
         """Student pressed start: ready up and begin preparation."""
@@ -254,8 +306,9 @@ class PracticeRoom:
             self.idle = asyncio.create_task(self._idle_loop(), name=f"practice-idle-{self.sid}")
 
     async def close(self) -> None:
-        """Cancel every background task this room started (called on disconnect)."""
-        tasks = [t for t in (self.burst, self.idle, *self._tasks) if t and not t.done()]
+        tasks = [
+            t for t in (self.burst, self.idle, self.warming, *self._tasks) if t and not t.done()
+        ]
         for task in tasks:
             task.cancel()
         # Wait for the cancellations to finish so nothing keeps running after disconnect.
@@ -288,6 +341,31 @@ class PracticeRoom:
         """Seconds into the discussion, from the last session row we loaded (0 if none)."""
         gd =self._started_at_gd
         return session_service.elapsed_discussion_seconds(gd) if gd else 0.0
+
+    async def _panel_unavailable(self, exc: QuotaExhausted) -> None:
+        """The model allowance is used up: say so, rather than fall silent.
+
+        At most once a minute, however many personas try to speak meanwhile.
+        """
+        logger.warning("persona turn: allowance used up", extra={"session_id": self.sid})
+        now = time.monotonic()
+        if now - self.quota_told_at < QUOTA_NOTICE_SECONDS:
+            return
+        self.quota_told_at = now
+        await self._send_json(
+            server_frame(
+                ServerEvent.ERROR,
+                self.sid,
+                {
+                    "code": "panel_unavailable",
+                    "message": (
+                        "The AI panel has used up today's allowance and can't speak right now. "
+                        f"It's back in about {exc.minutes} min. Finish now and your report "
+                        "will be written when it's back."
+                    ),
+                },
+            )
+        )
 
     # --------------------------------------------------------- student's turn
 
@@ -350,12 +428,17 @@ class PracticeRoom:
                 "stt", stt.name, purpose="practice", session_id=self.sid, provider=stt.name,
                 meta={"audio_bytes": len(blob)},
             ):  # fmt: skip
-                transcription = await stt.transcribe(blob)
+                transcription = await stt.transcribe(blob, hint=self._stt_hint())
         except Exception as exc:  # STT vendor/runtime failure must not kill the room
             logger.warning("practice STT failed", extra={"error": str(exc)})
             await self._send_json(
                 server_frame(
-                    ServerEvent.ERROR, self.sid, {"code": "stt_failed", "message": str(exc)}
+                    ServerEvent.ERROR,
+                    self.sid,
+                    {
+                        "code": "stt_failed",
+                        "message": "That didn't come through. Please say it again.",
+                    },
                 )
             )
             return
@@ -445,6 +528,9 @@ class PracticeRoom:
             if target:
                 self.redirects += 1
                 self.forced = (self.moderator, "redirect", target)
+        # A personal remark: the moderator answers it before the discussion moves on.
+        if self.moderator and panel.is_rude(text) and not self.forced:
+            self.forced = (self.moderator, "conduct", "")
         # Show the line in the transcript, echo it back to the student, then let personas reply.
         await self._announce(STUDENT_LABEL, self.student_display, text, changed, interrupts)
         await self._send_json(server_frame(ServerEvent.USER_TRANSCRIPT, self.sid, {"text": text}))
@@ -489,13 +575,32 @@ class PracticeRoom:
 
     # --------------------------------------------------------- persona's turn
 
-    def _addressed(self, text: str) -> str | None:
-        """Label of the persona the text names ("Arjun, what do you think?"), if any."""
+    def _stt_hint(self) -> str:
+        """Names the speech recogniser should spell right: the student's and the panel's."""
+        names = [self.student_name, *(p["name"] for p in self.personas.values())]
+        return "Group discussion. " + ", ".join(n for n in names if n) + "."
+
+    def _addressed(self, text: str, exclude: str | None = None) -> str | None:
+        """The persona a line is speaking to, by name (None if nobody is named).
+
+        Exact whole-word match first; then a close spelling (>= 0.8 similarity, same
+        first letter, 4+ letters), because speech recognition often bends names
+        ("Bhavna", "Citra"). `exclude` stops a persona from addressing themselves.
+        """
         lowered = text.lower()
         # Whole-word, case-insensitive match on each persona's name.
         for label, persona in self.personas.items():
+            if label == exclude:
+                continue
             if re.search(rf"\b{re.escape(persona['name'].lower())}\b", lowered):
                 return label
+        for word in re.findall(r"[a-z]{4,}", lowered):
+            for label, persona in self.personas.items():
+                name = persona["name"].lower()
+                if label == exclude or len(name) < 4 or word[0] != name[0]:
+                    continue
+                if difflib.SequenceMatcher(None, word, name).ratio() >= 0.8:
+                    return label
         return None
 
     def _note_turn(self, label: str, start: float, end: float, text: str) -> None:
@@ -570,9 +675,31 @@ class PracticeRoom:
     async def _burst(
         self, addressed: str | None = None, hold: float = 0.0, opening: bool = False
     ) -> None:
-        """A persona answers; sometimes another follows on, then the floor is the student's."""
+        """A persona answers; sometimes another follows on, then the floor is the student's.
+
+        The first reply is written while the student is still being heard out
+        (abhinav, arena-fast): the model call overlaps the listen pause instead of
+        following it. If the student carries on, that line is dropped unused, and
+        a turn it took from `forced` (a raised hand, a redirect) is owed again.
+        """
+        owed = self.forced
+        first: tuple[str | None, str | None, str] | None = None
+        early: asyncio.Task[Line] | None = None
         try:
+            when = await self._timing()
+            if addressed is None and self.pending_address:
+                # The student named nobody; the persona who was just asked answers.
+                addressed = self.pending_address
+            self.pending_address = None
+            if when is not None and when.phase != clock.OVER:
+                first = self._first_turn(addressed, opening, when)
+                if first[0] is not None and not self.user_active:
+                    early = asyncio.create_task(
+                        self._generate(self.personas[first[0]], when, first[1], first[2]),
+                        name=f"practice-early-{self.sid}",
+                    )
             if not await self._listen(hold):
+                self._give_back(first, owed)
                 return  # the student is still speaking; their next utterance re-triggers us
             # Wait for a line the student cut off to finish unwinding before replying.
             for _ in range(CUT_LINE_WAIT_STEPS):
@@ -580,6 +707,7 @@ class PracticeRoom:
                     break
                 await asyncio.sleep(0.1)  # a line the student cut is still unwinding
             if self.speaking:
+                self._give_back(first, owed)
                 return
             # Up to MAX_CHAIN personas speak in a row (usually one).
             for turn in range(MAX_CHAIN):
@@ -588,26 +716,32 @@ class PracticeRoom:
                     return
                 if self.concluded and when.converging:
                     return  # the discussion has been wrapped up: say nothing more
-                if opening and turn == 0 and self.moderator:
-                    # FR-14.3 / EC-14.1: the moderator opens and invites the student.
-                    label, cue, target = self.moderator, "open", ""
+                ready = None
+                if turn == 0 and first is not None:
+                    (label, cue, target), ready = first, early
+                elif turn == 0:
+                    label, cue, target = self._first_turn(addressed, opening, when)
                 else:
-                    label, cue, target = self._choose(
-                        addressed if turn == 0 else None, when.converging
-                    )
+                    # A persona who was asked a question by name answers it, unless a
+                    # turn is already owed; otherwise the next speaker is picked.
+                    if self.pending_address and not self.forced:
+                        label, cue, target = self.pending_address, None, ""
+                    else:
+                        label, cue, target = self._choose(None, when.converging)
+                    self.pending_address = None
                 if label is None or self.user_active:
                     return
                 async with chain(
                     f"persona turn: {self.personas[label]['name']}",
                     purpose="persona", session_id=self.sid, agent=self.personas[label]["name"],
                 ):  # fmt: skip
-                    cut = await self._persona_turn(label, cue, target)
+                    cut = await self._persona_turn(label, cue, target, ready)
                 if cue in ("open", "hand", "time") or cut or self.user_active or self.concluded:
                     return  # after an invitation the floor is the student's
                 if self.forced:
                     continue  # a turn is owed (the persona a redirect named): take it now
                 # Otherwise a follow-on speaker joins only some of the time (natural pacing).
-                if random.random() > CHAIN_PROBABILITY:
+                if self.pending_address is None and random.random() > CHAIN_PROBABILITY:
                     return
                 await asyncio.sleep(0.6)
         except asyncio.CancelledError:
@@ -615,6 +749,23 @@ class PracticeRoom:
         except Exception:
             # A persona failure must not take the socket down; log it and wait for the next trigger.
             logger.exception("persona burst failed", extra={"session_id": self.sid})
+        finally:
+            _discard(early)
+
+    def _first_turn(
+        self, addressed: str | None, opening: bool, when: clock.Timing
+    ) -> tuple[str | None, str | None, str]:
+        """Who answers first: at the opening the moderator, who opens and invites
+        the student (FR-14.3 / EC-14.1); else as `_choose` says."""
+        if opening and self.moderator:
+            return self.moderator, "open", ""
+        return self._choose(addressed, when.converging)
+
+    def _give_back(self, first: tuple | None, owed: tuple | None) -> None:
+        """A burst dropped before it spoke returns the turn it took: a raised hand
+        or a redirect is still owed, not lost to a student who kept talking."""
+        if owed is not None and first == owed and self.forced is None:
+            self.forced = owed
 
     async def _idle_loop(self) -> None:
         """Open the discussion, then nudge the student when the room goes quiet."""
@@ -695,9 +846,24 @@ class PracticeRoom:
             "\n".join(f"{who}: {text}" for who, text in self.lines[-HISTORY_LINES:])
             or "(nobody has spoken yet)"
         )
+        # The student's own earlier points, kept even after they scroll out of the
+        # 16-line window, so "going back to my point from earlier" can be answered.
+        said = [text for who, text in self.lines if who == self.student_name]
+        earlier = said[:-3][-6:]
+        if earlier:
+            history = (
+                f"Earlier points {self.student_name} made (still on the table):\n"
+                + "\n".join(f"- {t[:240]}" for t in earlier)
+                + "\n\n"
+                + history
+            )
         async with self.factory() as db:
             gd = await session_service.require_session(db, self.session_id)
             topic = gd.topic
+        provider = get_persona_llm_provider()
+        # The plain-text path where the provider has one (abhinav, arena-fast): no
+        # JSON to wrap the words in, so the line comes back as soon as it is said.
+        complete_text = getattr(provider, "complete_text", None)
         # Assemble the persona's full system prompt (character, stance, rules, clock, task).
         system = panel.persona_system(
             persona,
@@ -712,28 +878,55 @@ class PracticeRoom:
             target=self.personas[target]["name"] if target in self.personas else target,
             repeated=repeated,
             asked_ai=bool(self.ai_question),
+            reply="text" if complete_text is not None else "json",
         )
+        prompt = f"Discussion so far:\n{history}\n\nWhat do you say next?"
+        began = time.monotonic()
+        # The prompt caps the words; this caps tokens. A reasoning model spends
+        # some before it answers, and at 150 a long prompt left too few for the
+        # JSON (Groq: json_validate_failed, a student's turn went unanswered).
         with trace_context(
             purpose="persona", agent=persona["name"], session_id=self.sid, run=cue or "reply"
         ):
-            result = await get_persona_llm_provider().complete_json(
-                system=system,
-                prompt=f"Discussion so far:\n{history}\n\nWhat do you say next?",
-                schema=LINE_SCHEMA,
-                # The prompt caps the words; this caps tokens. A reasoning model spends
-                # some before it answers, and at 150 a long prompt left too few for the
-                # JSON (Groq: json_validate_failed, a student's turn went unanswered).
-                max_tokens=PERSONA_MAX_TOKENS,
-            )
-        # Clean the spoken text (some models wrap it in quotes) and build the typed result.
-        text = str(result.data.get("text", "")).strip().strip('"')
-        return Line(
-            speak=bool(result.data.get("speak", True)) and bool(text),
-            text=text,
-            is_conclusion=bool(result.data.get("is_conclusion", False)),
+            if complete_text is not None:
+                result = await complete_text(
+                    system=system, prompt=prompt, max_tokens=PERSONA_MAX_TOKENS
+                )
+                text = result.raw_text.strip().strip('"')
+                silent = not text or panel.SILENT in text.upper()
+                line = Line(
+                    speak=not silent,
+                    text="" if silent else text,
+                    is_conclusion=not silent and clock.looks_like_conclusion(text),
+                )
+            else:
+                result = await provider.complete_json(
+                    system=system, prompt=prompt, schema=LINE_SCHEMA, max_tokens=PERSONA_MAX_TOKENS
+                )
+                text = str(result.data.get("text", "")).strip().strip('"')
+                line = Line(
+                    speak=bool(result.data.get("speak", True)) and bool(text),
+                    text=text,
+                    is_conclusion=bool(result.data.get("is_conclusion", False)),
+                )
+        logger.info(
+            "persona line generated",
+            extra={
+                "session_id": self.sid,
+                "model": result.model,
+                "seconds": round(time.monotonic() - began, 2),
+                "tokens": result.output_tokens,
+            },
         )
+        return line
 
-    async def _persona_turn(self, label: str, cue: str | None = None, target: str = "") -> bool:
+    async def _persona_turn(
+        self,
+        label: str,
+        cue: str | None = None,
+        target: str = "",
+        ready: "asyncio.Task[Line] | None" = None,
+    ) -> bool:
         """One persona speaks. Returns True if the student cut them off.
 
         Two stages: the line is generated and streamed to the browser (`speaking`;
@@ -742,7 +935,8 @@ class PracticeRoom:
         an interruption - talking over a persona who has not started yet does not.
 
         `cue` is a special task for this turn (panel.cue_text): opening, inviting the
-        student, a redirect to `target`, a curveball, the close.
+        student, a redirect to `target`, a curveball, the close. `ready`: the line,
+        already being written while the student was heard out (`_burst`).
         """
         persona = self.personas[label]
         # Don't start a line if the discussion isn't live or has run out of time.
@@ -750,7 +944,10 @@ class PracticeRoom:
         if when is None or when.phase == clock.OVER:
             return False
         try:
-            line = await self._generate(persona, when, cue, target)
+            if ready is not None:
+                line = await ready
+            else:
+                line = await self._generate(persona, when, cue, target)
             if line.speak and cue is None:
                 # FR-14.5: a line that restates a recent point goes back once; restated
                 # again, the persona yields, and three yields bring a curveball (EC-14.4).
@@ -764,6 +961,9 @@ class PracticeRoom:
                             self.yields = 0
                             self.forced = (self.moderator, "curveball", "")
                         return False
+        except QuotaExhausted as exc:
+            await self._panel_unavailable(exc)
+            return False
         except LLMError as exc:
             logger.warning("persona turn failed", extra={"session_id": self.sid, "error": str(exc)})
             return False
@@ -897,6 +1097,7 @@ class PracticeRoom:
         if line.is_conclusion:
             self.concluded = True
         self.lines.append((persona["name"], text))
+        self.pending_address = self._addressed(text, exclude=label)
         self.last_speaker = label
         self.last_activity = time.monotonic()
         self._note_turn(label, start, end, text)

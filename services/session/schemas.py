@@ -61,8 +61,7 @@ class SessionCreate(BaseModel):
     rubric_weights: dict[str, float] | None = None
     # group means people in a lobby; solo means one student practising against AI personas.
     mode: Literal["group", "solo"] = "group"
-    # Solo only: up to four AI participants.
-    personas: list[dict] = Field(default_factory=list, max_length=4)
+    personas: list[dict] = Field(default_factory=list, max_length=5)
 
     @model_validator(mode="after")
     def check_capacity(self) -> "SessionCreate":

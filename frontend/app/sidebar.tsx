@@ -76,11 +76,9 @@ export function Sidebar() {
 
   // The logo link, reused in every layout below.
   const brand = (
-    <Link href="/" className="brand">
-      <span className="logo-mark" aria-hidden>
-        GD
-      </span>
-      <span>GD Platform</span>
+    <Link href="/" className="brand wordmark" aria-label="Home">
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src="/logo.png" alt="" height={36} style={{ height: 36, width: "auto", display: "block" }} />
     </Link>
   );
 
@@ -125,52 +123,48 @@ export function Sidebar() {
     );
   }
 
-  /** One sidebar link, optionally with an unread-count badge. */
-  const item = (href: string, label: string, icon: IconName, active: boolean, badge?: number) => (
-    <Link
-      key={href}
-      href={href}
-      className={`side-link ${active ? "side-link--active" : ""}`}
-      aria-current={active ? "page" : undefined}
-    >
-      <Icon name={icon} className="nav-icon" />
-      <span>{label}</span>
-      {badge ? (
-        <span className="count" aria-label={`${badge} unread`}>
-          {badge}
-        </span>
-      ) : null}
-    </Link>
-  );
-
   const initial = (user.full_name || user.email)[0].toUpperCase();
 
   return (
-    <aside className="sidebar">
+    <header className="guestbar topnav">
       {brand}
-      <nav className="side-nav" aria-label="Main">
-        {MAIN_NAV.map((n) => item(n.href, n.label, n.icon, n.match(pathname)))}
+      <nav className="topnav-links" aria-label="Main">
+        {MAIN_NAV.map((n) => (
+          <Link
+            key={n.href}
+            href={n.href}
+            className={`topnav-link ${n.match(pathname) ? "topnav-link--active" : ""}`}
+            aria-current={n.match(pathname) ? "page" : undefined}
+          >
+            {n.label}
+          </Link>
+        ))}
       </nav>
-      {user.role !== "candidate" && (
-        <nav className="side-nav" aria-label="Developer">
-          {item("/observability", "Observability", "chart", pathname.startsWith("/observability"))}
-        </nav>
-      )}
-      <nav className="side-nav side-nav--lower" aria-label="Account">
-        {item("/notifications", "Notifications", "bell", pathname === "/notifications", unread)}
-        {item("/profile", "Profile", "user", pathname === "/profile")}
-      </nav>
-      <div className="side-user">
-        <span className="avatar">{initial}</span>
-        <span className="side-user-name">
-          {user.full_name}
-          <span className="meta">{user.role}</span>
-        </span>
+      <div className="topnav-end">
         <ThemeToggle />
-        <button type="button" className="secondary side-signout" onClick={handleSignOut}>
-          Sign out
-        </button>
+        <Link
+          href="/notifications"
+          className={`topnav-bell ${pathname === "/notifications" ? "topnav-bell--active" : ""}`}
+          aria-label={unread ? `Notifications, ${unread} unread` : "Notifications"}
+        >
+          <Icon name="bell" className="nav-icon" />
+          {unread ? <span className="count">{unread}</span> : null}
+        </Link>
+        <details className="topnav-user">
+          <summary className="avatar" aria-label="Account">
+            {initial}
+          </summary>
+          <div className="topnav-menu">
+            <strong>{user.full_name}</strong>
+            <span className="meta">{user.role}</span>
+            <Link href="/profile">Profile</Link>
+            {user.role !== "candidate" && <Link href="/observability">Observability</Link>}
+            <button type="button" className="secondary" onClick={handleSignOut}>
+              Sign out
+            </button>
+          </div>
+        </details>
       </div>
-    </aside>
+    </header>
   );
 }

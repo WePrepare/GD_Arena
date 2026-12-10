@@ -19,11 +19,11 @@ Depends on:  common/config.py (settings), llm/base.py (the interface),
              imported lazily so an unused vendor SDK is never required.
 """
 
-import logging  # provider selection logs
+import logging
 
-from services.common.config import settings  # llm_provider, model names
-from services.llm.base import LLMError, LLMProvider, LLMResult  # the shared interface
-from services.llm.stub_provider import StubLLM  # offline default provider
+from services.common.config import settings
+from services.llm.base import LLMError, LLMProvider, LLMResult, QuotaExhausted
+from services.llm.stub_provider import StubLLM
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,9 @@ __all__ = [
     "LLMError",
     "LLMProvider",
     "LLMResult",
+    "QuotaExhausted",
     "StubLLM",
+    "allowance_back_in",
     "get_llm_provider",
     "get_persona_llm_provider",
     "get_provider_for_model",
@@ -79,6 +81,20 @@ def get_llm_provider() -> LLMProvider:
     return _provider
 
 
+
+def allowance_back_in() -> float | None:
+    """Seconds until GD's models have allowance again, when every one of them is
+    out past a busy minute (a daily cap); None while any has headroom, and for a
+    provider with no published caps."""
+    if settings.llm_provider.lower() != "openai":
+        return None
+    from services.llm import openai_provider
+
+    fallbacks = [m.strip() for m in settings.llm_fallback_models.split(",") if m.strip()]
+    models = [m for m in (settings.llm_model, settings.persona_llm_model.strip(), *fallbacks) if m]
+    return openai_provider.allowance_back_in(list(dict.fromkeys(models)))
+
+
 _persona_provider: LLMProvider | None = None
 
 
@@ -92,15 +108,23 @@ def get_persona_llm_provider() -> LLMProvider:
     global _persona_provider
     base = get_llm_provider()
     model = settings.persona_llm_model.strip()
-    # No separate persona model configured (or stub/test provider): reuse the main one.
-    if not model or base.name not in {"openai", "anthropic"} or base.model == model:
+    url = settings.persona_llm_base_url.strip()
+    if not model or base.name not in {"openai", "anthropic"}:
+        return base
+    if base.model == model and not url:
         return base
     # (Re)build the persona provider only when it is missing or the model changed.
     if _persona_provider is None or _persona_provider.model != model:
         if base.name == "openai":
             from services.llm.openai_provider import OpenAIProvider
 
-            _persona_provider = OpenAIProvider(model=model)
+            # A persona vendor of its own when a base URL is set (abhinav, arena-fast);
+            # otherwise the main endpoint and key.
+            _persona_provider = OpenAIProvider(
+                model=model,
+                api_key=settings.persona_llm_api_key.strip() or None,
+                base_url=url or None,
+            )
         else:
             from services.llm.anthropic_provider import AnthropicProvider
 

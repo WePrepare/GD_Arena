@@ -54,8 +54,15 @@ import re  # parse "try again in Xs" out of 429 messages
 import time  # monotonic clock for model cooldowns
 from typing import Any  # JSON schema / message types
 
-from services.common.config import settings  # model, key, base URL, limits, fallbacks
-from services.llm.base import LLMError, LLMResult, ToolDefinition, ToolInvocation  # interface
+from services.common.config import settings
+from services.llm import json_repair
+from services.llm.base import (
+    LLMError,
+    LLMResult,
+    QuotaExhausted,
+    ToolDefinition,
+    ToolInvocation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +70,16 @@ logger = logging.getLogger(__name__)
 #: provider in the process, because the vendor's limit is per model, not per
 #: caller: the personas and the evaluators draw on the same buckets.
 _COOLING_UNTIL: dict[str, float] = {}
+
+
+#: A wait longer than this is a daily allowance, not a busy minute: the call
+#: fails at once with `QuotaExhausted` instead of sleeping through it.
+LONG_WAIT_SECONDS = 90.0
+
+#: Per-attempt limit for a spoken line (`complete_text`).
+TEXT_TIMEOUT_SECONDS = 6.0
+#: A second identical call races the first if it has not answered by then.
+HEDGE_AFTER_SECONDS = 1.5
 
 
 async def _model_with_headroom(models: list[str]) -> str:
@@ -74,8 +91,21 @@ async def _model_with_headroom(models: list[str]) -> str:
             return model
     # Every model is cooling: sleep until the one that reopens first.
     soonest = min(models, key=lambda m: _COOLING_UNTIL.get(m, 0.0))
-    await asyncio.sleep(max(_COOLING_UNTIL[soonest] - now, 0.0))
+    wait = _COOLING_UNTIL[soonest] - now
+    if wait > LONG_WAIT_SECONDS:
+        raise QuotaExhausted(wait)
+    await asyncio.sleep(max(wait, 0.0))
     return soonest
+
+
+def allowance_back_in(models: list[str]) -> float | None:
+    """Seconds until one of `models` is usable again, if every one is out for longer
+    than a busy minute (a daily cap); None while any of them has headroom soon."""
+    now = time.monotonic()
+    waits = [_COOLING_UNTIL.get(model, 0.0) - now for model in models]
+    if not waits or min(waits) <= LONG_WAIT_SECONDS:
+        return None
+    return min(waits)
 
 
 class OpenAIProvider:
@@ -90,12 +120,15 @@ class OpenAIProvider:
         *,
         timeout: float | None = None,
         max_retries: int | None = None,
+        base_url: str | None = None,
     ) -> None:
         # Explicit arguments win; otherwise fall back to values from settings/.env.
         self.model = model or settings.llm_model
         self._api_key = api_key or settings.llm_api_key or settings.openai_api_key or None
         self._timeout = timeout if timeout is not None else settings.llm_timeout_seconds
         self._max_retries = max_retries if max_retries is not None else settings.llm_max_retries
+        # This provider's own endpoint: the personas may live on another vendor's.
+        self._base_url = base_url if base_url is not None else settings.openai_base_url
         self._client = None
         # Optional cap on simultaneous requests (0 = unlimited) to stay inside vendor limits.
         limit = settings.llm_max_concurrency
@@ -172,8 +205,7 @@ class OpenAIProvider:
                         if call := _refused_tool_call(again):
                             raise call from again
                         raise
-            except MisroutedToolCall:
-                # Recovered intent is not an error; let complete_with_tools handle it.
+            except (MisroutedToolCall, QuotaExhausted):
                 raise
             except Exception as exc:
                 # Dropped connections and 5xx get two brief retries; anything else fails now.
@@ -210,11 +242,92 @@ class OpenAIProvider:
             kwargs: dict[str, Any] = {"timeout": self._timeout, "max_retries": 0}
             if self._api_key:
                 kwargs["api_key"] = self._api_key
-            # A custom base URL points the same client at Groq, Gemini, etc.
-            if settings.openai_base_url:
-                kwargs["base_url"] = settings.openai_base_url
+            if self._base_url:
+                kwargs["base_url"] = self._base_url
             self._client = AsyncOpenAI(**kwargs)
         return self._client
+
+    async def warm_up(self) -> None:
+        """Open the HTTPS connection ahead of the first spoken line (best effort)."""
+        try:
+            await self._get_client().models.list()
+        except Exception:  # noqa: BLE001 - only a head start, never a failure
+            logger.info("llm warm-up skipped")
+
+    async def complete_text(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        max_tokens: int,
+    ) -> LLMResult:
+        """Plain spoken text, no JSON wrapper: the fast path for a persona's line
+        (abhinav, arena-fast).
+
+        Hedged: free tiers answer in ~0.4 s but now and then stall for seconds. If
+        the first call has not answered after HEDGE_AFTER_SECONDS an identical one
+        races it and the first to finish wins; a call that fails outright is
+        replaced the same way, once. Each goes through `_create`, so a model
+        cooling after a 429 is skipped and the concurrency cap holds. Out of
+        allowance raises `QuotaExhausted` as it is — the room says so — and
+        whatever is still in flight is cancelled on every way out, a caller's
+        cancellation included: a stalled request left running spends the same
+        per-minute tokens the next line needs.
+        """
+        client = self._get_client()
+
+        def request() -> asyncio.Task:
+            return asyncio.ensure_future(
+                self._create(
+                    client,
+                    model=self.model,
+                    max_completion_tokens=max_tokens,
+                    # A line is ~70 tokens: a call slower than this is stuck, not busy.
+                    timeout=TEXT_TIMEOUT_SECONDS,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": prompt},
+                    ],
+                )
+            )
+
+        pending = {request()}
+        hedged = False
+        response = None
+        error: BaseException | None = None
+        try:
+            while pending and response is None:
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=None if hedged else HEDGE_AFTER_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    if task.exception() is None:
+                        response = task.result()
+                        break
+                    error = task.exception()
+                    if isinstance(error, QuotaExhausted):
+                        raise error
+                if response is None and not hedged and (not done or error is not None):
+                    hedged = True
+                    pending.add(request())
+        finally:
+            for task in pending:
+                task.cancel()
+        if response is None:
+            raise LLMError(f"openai request failed: {error}") from error
+        choice = response.choices[0]
+        text = (choice.message.content or "").strip()
+        usage = response.usage
+        return LLMResult(
+            data={"text": text},
+            model=response.model,
+            input_tokens=usage.prompt_tokens if usage else 0,
+            output_tokens=usage.completion_tokens if usage else 0,
+            raw_text=text,
+            metadata={"finish_reason": choice.finish_reason, "hedged": hedged},
+        )
 
     async def complete_json(
         self,
@@ -281,6 +394,8 @@ class OpenAIProvider:
             except json.JSONDecodeError as exc:
                 # Unparseable JSON: remember it and try again.
                 last_error = exc
+            except QuotaExhausted:
+                raise  # retrying cannot help, and the caller says how long it will be
             except Exception as exc:
                 last_error = exc
                 # A non-transient failure will fail the same way, so stop now.
@@ -326,7 +441,7 @@ class OpenAIProvider:
         is done it returns content matching the schema.
         """
         client = self._get_client()
-        if settings.openai_base_url:
+        if self._base_url:
             # Other OpenAI-compatible vendors (e.g. Groq) reject response_format together
             # with tools, so the schema goes in the prompt; the contract gate still validates.
             system = (
@@ -354,8 +469,7 @@ class OpenAIProvider:
         by_name = {tool.name: tool for tool in tools}
         invocations: list[ToolInvocation] = []
         input_tokens = output_tokens = 0
-        # Allow one "that wasn't valid JSON, try again" nudge per call.
-        bad_json_retried = False
+        bad_json_retries = 0
 
         # Each round is one model call; stop when it answers instead of asking for a tool.
         for _round in range(max_rounds):
@@ -367,8 +481,7 @@ class OpenAIProvider:
                     "messages": messages,
                     "tools": tool_specs,
                 }
-                # Only genuine OpenAI accepts a response_format alongside tools.
-                if not settings.openai_base_url:
+                if not self._base_url:
                     request["response_format"] = {
                         "type": "json_schema",
                         "json_schema": {
@@ -422,6 +535,8 @@ class OpenAIProvider:
                     }
                 )
                 continue
+            except QuotaExhausted:
+                raise
             except Exception as exc:
                 raise LLMError(f"openai tool request failed: {exc}") from exc
 
@@ -473,11 +588,12 @@ class OpenAIProvider:
             try:
                 data = _parse_json(text)
             except json.JSONDecodeError as exc:
-                if bad_json_retried:
+                if bad_json_retries >= 2:
                     raise LLMError(f"tool-using response was not valid JSON: {exc}") from exc
-                # Asked once more: a dropped comma in a long verdict should not cost
-                # the candidate a whole dimension.
-                bad_json_retried = True
+                # Asked again, up to twice: a dropped comma or a stray quote in a long
+                # verdict should not cost the candidate a whole dimension. (`_parse_json`
+                # has already tried to mend the punctuation.)
+                bad_json_retries += 1
                 messages.append({"role": "assistant", "content": text})
                 messages.append(
                     {
@@ -525,13 +641,13 @@ def _echo_tool_call(call) -> dict[str, Any]:
 def _parse_json(text: str) -> Any:
     """json.loads, tolerating the markdown fence or lead-in prose some vendors add."""
     try:
-        return json.loads(text)
+        return json_repair.loads(text)
     except json.JSONDecodeError:
         # Fall back to the outermost {...} span, dropping any fence or chatter around it.
         start, end = text.find("{"), text.rfind("}")
         if start == -1 or end <= start:
             raise
-        return json.loads(text[start : end + 1])
+        return json_repair.loads(text[start : end + 1])
 
 
 class MisroutedToolCall(Exception):
@@ -581,20 +697,21 @@ def _rate_limit_wait(exc: Exception) -> float | None:
     """Seconds to wait if `exc` is an HTTP 429, else None."""
     if getattr(exc, "status_code", None) != 429:
         return None
-    # Preferred source: the standard Retry-After header (capped so we never sleep absurdly long).
+    # Uncapped: a daily cap names minutes or hours ("try again in 19m57.5s"), and
+    # `_model_with_headroom` turns a wait that long into `QuotaExhausted`.
+    waits: list[float] = []
     headers = getattr(getattr(exc, "response", None), "headers", None) or {}
     retry_after = headers.get("retry-after")
     if retry_after:
         try:
-            return min(float(retry_after) + 0.5, 65.0)
+            waits.append(float(retry_after) + 0.5)
         except ValueError:
             pass
-    # Some vendors only say "try again in 1m2.5s" inside the message text.
-    match = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(exc))
-    if match:
-        return min(int(match.group(1) or 0) * 60 + float(match.group(2)) + 0.5, 65.0)
-    # No hint at all: a modest default pause.
-    return 10.0
+    match = re.search(r"try again in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", str(exc))
+    if match and any(match.groups()):
+        hours, minutes, seconds = (float(g or 0) for g in match.groups())
+        waits.append(hours * 3600 + minutes * 60 + seconds + 0.5)
+    return max(waits) if waits else 10.0
 
 
 def _strict_compatible(schema: dict[str, Any]) -> bool:
@@ -637,6 +754,8 @@ def _strict_compatible(schema: dict[str, Any]) -> bool:
 def _is_retryable(exc: Exception) -> bool:
     """Rate limits, timeouts, connection drops and 5xx are worth another go; a
     400 means the request itself is wrong and will fail identically."""
+    if isinstance(exc, QuotaExhausted):
+        return False  # minutes or hours away: another go now fails the same way
     try:
         import openai
     except ImportError:  # pragma: no cover

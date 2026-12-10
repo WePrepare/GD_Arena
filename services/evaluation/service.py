@@ -46,10 +46,11 @@ and `run_job` clears any partial output before re-running, so a redelivered
 message converges on one consistent report rather than two contradictory ones.
 """
 
-import asyncio  # run work concurrently; cancellation handling
-import logging  # job lifecycle logs
-import uuid  # session/job id types
-from dataclasses import dataclass  # small result containers
+import asyncio
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession  # database session
 
@@ -83,20 +84,22 @@ from services.evaluation.report import (  # assemble report objects
     build_group_report,
     entry_moments,
 )
-from services.evaluation.supervisor import run as run_supervisor  # native (asyncio) engine
-from services.evaluation.synthesis import synthesise  # per-candidate narrative
-from services.evaluation.tools import TurnRecord  # turn data for evidence tools
-from services.metrics import service as metrics_service  # deterministic metrics
-from services.notifications.models import NotificationKind  # notification types
-from services.notifications.service import notify  # tell users their report is ready
-from services.observability.recorder import chain  # group a run's calls under one parent
-from services.observer import service as observer_service  # final rolling state
-from services.realtime.hub import hub  # push evaluation completion to the room
-from services.realtime.protocol import ServerEvent, server_frame  # WebSocket event frames
-from services.session import repository as session_repo  # session/participant lookups
-from services.session import service as session_service  # session access and state
-from services.session.models import GDSession  # session row type
-from services.session.state import (  # state machines
+from services.evaluation.supervisor import run as run_supervisor
+from services.evaluation.synthesis import synthesise
+from services.evaluation.tools import TurnRecord
+from services.llm import QuotaExhausted, allowance_back_in
+from services.metrics import service as metrics_service
+from services.metrics.discourse import build_discourse_graph
+from services.notifications.models import NotificationKind
+from services.notifications.service import notify
+from services.observability.recorder import chain
+from services.observer import service as observer_service
+from services.realtime.hub import hub
+from services.realtime.protocol import ServerEvent, server_frame
+from services.session import repository as session_repo
+from services.session import service as session_service
+from services.session.models import GDSession
+from services.session.state import (
     EvaluationState,
     SessionState,
     transition_evaluation,
@@ -421,6 +424,10 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
         await _set_job_state(session, job, EvaluationState.WAITING_FOR_AGENT)
     # If every agent failed there is nothing to aggregate; raise so the worker retries.
     if not any(outcome.outputs_by_candidate.values()):
+        # Every agent failed because the model allowance is spent: say so, and when
+        # it is back, so the worker can run this job again then (not a bug report).
+        if (back_in := allowance_back_in()) is not None:
+            raise QuotaExhausted(back_in)
         raise RuntimeError(
             f"every evaluator agent failed ({len(outcome.failures)} calls); "
             "job cannot aggregate"
@@ -473,6 +480,10 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
                     ),
                     "interruption_penalty": score.penalty,
                     "interruption_times": score.interruption_times,
+                    # An evaluator that did not return a result leaves a dimension out; history keeps such a
+                    # score out of the average (it is built from fewer dimensions than the rubric asks for).
+                    "missing_dimensions": score.missing_dimensions,
+                    "review_reasons": score.review_reasons,
                 },
             ),
         )
@@ -495,6 +506,7 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
             metrics=metrics.per_candidate[label],
             synthesis=syntheses[label].to_dict() if label in syntheses else {},
             moments=entry_moments(segments, label, names.get(label, label), speaker_names),
+            segments=segments,
         )
         # Past scores only coach: shown beside the report, never fed to an evaluator.
         if user_ids.get(label):
@@ -516,6 +528,10 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     # Then the group-level report (candidate_label=None marks it as the group's).
     group = build_group_report(str(gd.id), gd.topic, scores, metrics, state)
     body = group.to_dict()
+    body["discourse_graph"] = build_discourse_graph(segments, set(metrics.per_candidate))
+    # Who each label is, AI panelists included, so the domination index and the
+    # discourse graph can name people rather than show "P2".
+    body["names"] = speaker_names
     # The group report agent writes the narrative; every figure in `body` stays computed.
     async with chain(
         "group report", purpose="group_report", session_id=str(gd.id), run=run_tag
@@ -641,10 +657,16 @@ async def _increment_sessions_completed(session: AsyncSession, user_ids: list) -
     await session.flush()
 
 
-async def fail_job(session: AsyncSession, job: EvaluationJob, error: str) -> EvaluationJob:
-    """Mark a job failed. The session stays EVALUATING so it can be retried."""
-    # Keep the error message bounded so it fits the column and the API response.
+async def fail_job(
+    session: AsyncSession, job: EvaluationJob, error: str, *, retry_after: datetime | None = None
+) -> EvaluationJob:
+    """Mark a job failed. The session stays EVALUATING so it can be retried.
+
+    `retry_after`: the job failed only for want of model allowance, and the
+    worker runs it again from then (`worker.sweep`).
+    """
     job.error = error[:2000]
+    job.retry_after = retry_after
     job.state = str(transition_evaluation(EvaluationState(job.state), EvaluationState.FAILED))
     await session.flush()
     logger.error(

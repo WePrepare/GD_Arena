@@ -1,12 +1,14 @@
 import type { Metadata } from "next";  // page metadata type
 
-import { AuthProvider } from "@/lib/auth-context";  // makes the signed-in user available everywhere
-import { Sidebar } from "./sidebar";  // left navigation
-import "./globals.css";  // base styles
-import "./immersive.css";  // styles for the live practice/room screens
-import "./refresh.css";  // design refresh layer 1
-import "./refresh2.css";  // design refresh layer 2
-import "./refresh3.css";  // design refresh layer 3
+import { AuthProvider } from "@/lib/auth-context";
+import { Sidebar } from "./sidebar";
+import "./globals.css";
+import "./immersive.css";
+import "./refresh.css";
+import "./refresh2.css";
+import "./refresh3.css";
+import "./figma.css";
+import "./gdset.css";
 import "./observability.css";  // tracing dashboard
 import "./theme.css";  // dark theme, loaded last so its tokens win
 
@@ -14,6 +16,7 @@ import "./theme.css";  // dark theme, loaded last so its tokens win
 export const metadata: Metadata = {
   title: "GD Platform",
   description: "Group Discussion platform with agentic AI evaluation — local development",
+  icons: { icon: "/favicon.png" },
 };
 
 /** App shell: auth provider, sidebar and the page content area. */

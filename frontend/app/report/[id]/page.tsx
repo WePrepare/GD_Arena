@@ -15,11 +15,12 @@ import { useCallback, useEffect, useState } from "react";  // state, effects and
 
 import { Icon } from "@/app/icons";  // icon set
 import { AnimatedBar, ScoreRing, Skeleton } from "@/app/motion";
-import { ApiError, evaluation, sessions } from "@/lib/api";  // session and evaluation calls
-import { TranscriptCard } from "@/app/transcript-card";  // the raw transcript
-import { useAuth } from "@/lib/auth-context";  // tell host from candidate
+import { ApiError, evaluation, momentReplay, sessions } from "@/lib/api";
+import { TranscriptCard } from "@/app/transcript-card";
+import { useAuth } from "@/lib/auth-context";
 import type {
   CandidateReportBody,
+  EntryMoment,
   SynthesisBody,
   EvaluationStatus,
   GDSession,
@@ -109,11 +110,14 @@ export default function ReportPage() {
   // including before the job exists: opened straight from "Finish", the first
   // status call can 404, and polling only on a pending status left the page
   // saying "updates by itself" while it never asked again (19 Oct, Day 4 walk).
+  // A report held up by the model allowance runs again by itself; the page keeps
+  // asking, less often, so it lands here without a reload.
+  const retrying = status?.state === "FAILED" && Boolean(status.retry_after);
   useEffect(() => {
-    if (!pending && !waiting) return;
-    const timer = setInterval(() => void load(), 3000);
+    if (!pending && !waiting && !retrying) return;
+    const timer = setInterval(() => void load(), retrying ? 30000 : 3000);
     return () => clearInterval(timer);
-  }, [pending, waiting, load]);
+  }, [pending, waiting, retrying, load]);
 
   if (!session) return error ? <p className="empty">{error}</p> : <Skeleton rows={3} tall />;
 
@@ -256,7 +260,9 @@ function Completing({ status, session }: { status: EvaluationStatus | null; sess
 /** Evaluation status card with the agents used and the rubric/prompt/agent versions. */
 function EvaluationProgress({ status }: { status: EvaluationStatus }) {
   const done = status.state === "COMPLETED";
-  const failed = status.state === "FAILED";
+  // Held up by the model allowance, not broken: it runs again by itself.
+  const waiting = status.state === "FAILED" && Boolean(status.retry_after);
+  const failed = status.state === "FAILED" && !waiting;
   return (
     <div className="card">
       <div className="row row--between row--wrap">
@@ -267,9 +273,14 @@ function EvaluationProgress({ status }: { status: EvaluationStatus }) {
           </p>
         </div>
         <span className={`pill ${done ? "pill--live" : failed ? "pill--warn" : ""}`}>
-          {status.state.replace(/_/g, " ").toLowerCase()}
+          {waiting ? "waiting" : status.state.replace(/_/g, " ").toLowerCase()}
         </span>
       </div>
+      {waiting && status.error && (
+        <p className="meta" style={{ marginTop: "0.8rem" }}>
+          {status.error}
+        </p>
+      )}
       {failed && status.error && (
         <div className="alert alert--error" style={{ marginTop: "0.8rem" }}>
           {status.error}
@@ -368,7 +379,9 @@ function CandidateReportCard({
       )}
 
       <div key={tab} className="tab-panel">
-        {tab === "summary" && <SummaryTab body={body} synthesis={synthesis} />}
+        {tab === "summary" && (
+          <SummaryTab body={body} synthesis={synthesis} sessionId={session.id} canReplay={session.mode === "solo"} />
+        )}
         {tab === "analysis" && (
           <AnalysisTab body={body} session={session} synthesis={synthesis} status={status} />
         )}
@@ -381,13 +394,73 @@ function CandidateReportCard({
   );
 }
 
+function MissedEntries({
+  body,
+  sessionId,
+  canReplay,
+}: {
+  body: CandidateReportBody;
+  sessionId: string;
+  canReplay: boolean;
+}) {
+  const [busy, setBusy] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const missed = (body.entry_moments ?? []).filter((m) => m.missed);
+  if (missed.length === 0) return null;
+
+  async function play(moment: EntryMoment) {
+    setBusy(moment.seconds);
+    setError(null);
+    try {
+      const replay = await momentReplay(sessionId, moment.seconds);
+      if (replay.kind === "audio") {
+        await new Audio(replay.url).play();
+      } else if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.speak(new SpeechSynthesisUtterance(replay.text));
+      }
+    } catch {
+      setError("Could not play that moment.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className="narrative">
+      <h3 className="report-section">Openings you let pass</h3>
+      <ul>
+        {missed.map((m) => (
+          <li key={m.seconds}>
+            At {m.timestamp}, {m.speaker}: &ldquo;{m.quote}&rdquo;{" "}
+            {canReplay && (
+              <button
+                type="button"
+                className="arena-btn"
+                disabled={busy !== null}
+                onClick={() => play(m)}
+              >
+                {busy === m.seconds ? "Playing…" : "Play"}
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {error && <p className="meta">{error}</p>}
+    </section>
+  );
+}
+
 /** Overall score, headline summary, strengths and the measured numbers. */
 function SummaryTab({
   body,
   synthesis,
+  sessionId,
+  canReplay,
 }: {
   body: CandidateReportBody;
   synthesis: Partial<SynthesisBody> | null;
+  sessionId: string;
+  canReplay: boolean;
 }) {
   return (
     <>
@@ -444,6 +517,8 @@ function SummaryTab({
           )}
         </div>
       </div>
+
+      <MissedEntries body={body} sessionId={sessionId} canReplay={canReplay} />
 
       {synthesis?.summary && (
         <section className="narrative">
@@ -581,6 +656,8 @@ function AnalysisTab({
       )}
 
       <ScoreBreakdown body={body} session={session} />
+
+      <ContributionMeasures measures={body.spec_dimensions} />
 
       <h3 className="report-section">Why each score: the evaluators&rsquo; reasoning</h3>
       <div className="dimension-grid">
@@ -871,6 +948,107 @@ function MetricsGrid({ metrics }: { metrics: CandidateReportBody["metrics"] }) {
   );
 }
 
+/** FR-14.15's six measures, in the order a discussion runs, named for a student. */
+const MEASURES: [string, string][] = [
+  ["entry_skill", "Taking openings"],
+  ["novelty", "New points"],
+  ["uptake", "Building on others"],
+  ["listening", "Listening"],
+  ["floor_dynamics", "Sharing the floor"],
+  ["closure", "Summing up"],
+];
+
+/**
+ * The six contribution measures, counted from the transcript (FR-14.15). Each shows
+ * what it was counted from, because these are proxies a student should be able to
+ * check and question, and none of them moves the overall score.
+ */
+function ContributionMeasures({ measures }: { measures?: CandidateReportBody["spec_dimensions"] }) {
+  if (!measures || Object.keys(measures).length === 0) return null;
+  return (
+    <section className="narrative">
+      <h3 className="report-section">How you took part</h3>
+      <p className="meta" style={{ margin: "0 0 0.6rem" }}>
+        Counted from the transcript, not judged by a model. Each says what it was counted from.
+        They do not change your overall score.
+      </p>
+      <div className="dimension-grid">
+        {MEASURES.filter(([key]) => measures[key]).map(([key, label]) => {
+          const { score, basis } = measures[key];
+          return (
+            <div key={key} className="dimension-card">
+              <div className="row row--between">
+                <strong>{label}</strong>
+                {score == null ? (
+                  <span className="meta">not measured</span>
+                ) : (
+                  <span className={`dimension-score ${scoreClass(score * 10)}`}>
+                    {score.toFixed(1)}
+                    <small>/10</small>
+                  </span>
+                )}
+              </div>
+              {score != null && (
+                <AnimatedBar value={score * 10} tone={scoreTone(score * 10)} />
+              )}
+              <p className="meta" style={{ margin: "0.4rem 0 0" }}>
+                {basis}
+              </p>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+const DOMINATION_WORDS: Record<string, string> = {
+  leading: "holds the floor and builds on others",
+  bulldozing: "holds the floor by cutting in or talking past others",
+  balanced: "a fair share",
+};
+const EDGE_WORDS: [string, string][] = [
+  ["answer", "answers"],
+  ["challenge", "challenges"],
+  ["support", "supports"],
+  ["extend", "follow-ons"],
+  ["new", "new threads"],
+];
+
+/** FR-14.16 and FR-14.14 for the host: who led, who bulldozed, how points connected. */
+function FloorAndFlow({ body }: { body: GroupReportBody }) {
+  const domination = Object.entries(body.domination ?? {}).sort(
+    (a, b) => b[1].floor_share - a[1].floor_share,
+  );
+  const counts = body.discourse_graph?.counts;
+  if (domination.length === 0 && !counts) return null;
+  const nameOf = (label: string) => body.names?.[label] ?? label;
+  return (
+    <>
+      <dt>Floor and flow</dt>
+      <dd>
+        {domination.length > 0 && (
+          <ul style={{ margin: "0.2rem 0 0.6rem", paddingLeft: "1.2rem" }}>
+            {domination.map(([label, d]) => (
+              <li key={label}>
+                <strong>{nameOf(label)}</strong>: {Math.round(d.floor_share * 100)}% of the floor —{" "}
+                {DOMINATION_WORDS[d.kind] ?? d.kind}
+              </li>
+            ))}
+          </ul>
+        )}
+        {counts && (
+          <p className="meta" style={{ margin: "0 0 0.9rem" }}>
+            How contributions connected:{" "}
+            {EDGE_WORDS.map(([key, word]) => `${counts[key] ?? 0} ${word}`).join(" · ")}. Read from
+            the wording of each line, so a guide rather than a verdict.
+          </p>
+        )}
+      </dd>
+    </>
+  );
+}
+
 /** Host-only summary of the whole discussion. */
 function GroupReportCard({ body }: { body: GroupReportBody }) {
   return (
@@ -907,6 +1085,8 @@ function GroupReportCard({ body }: { body: GroupReportBody }) {
           </dd>
         </>
       )}
+
+      <FloorAndFlow body={body} />
 
       <dt>Turning point</dt>
       <dd>{body.turning_point}</dd>
@@ -956,8 +1136,11 @@ function ParticipantsTable({
   selected: string | null;
 }) {
   const names = new Map(participants.map((p) => [p.candidate_label, p.display_name]));
-  const ranked = [...scores].sort((a, b) => b.overall - a.overall);
-  const dims = Array.from(new Set(ranked.flatMap((s) => Object.keys(s.dimensions))));
+  // Seat order, never best-first, and no "highest score" mark (AC-14.4, the spec's
+  // Trap 6): anyone can host a room of friends, and a sorted table with a trophy
+  // is a leaderboard with the quiet student at the bottom.
+  const seated = [...scores].sort((a, b) => a.candidate_label.localeCompare(b.candidate_label));
+  const dims = Array.from(new Set(seated.flatMap((s) => Object.keys(s.dimensions))));
   return (
     <div className="card">
       <div className="row row--between" style={{ marginBottom: "0.8rem" }}>
@@ -979,7 +1162,7 @@ function ParticipantsTable({
             </tr>
           </thead>
           <tbody>
-            {ranked.map((score, index) => {
+            {seated.map((score) => {
               const display = names.get(score.candidate_label) ?? `Candidate ${score.candidate_label}`;
               const isAI = display.endsWith("(AI)");
               return (
@@ -997,11 +1180,6 @@ function ParticipantsTable({
                       <span>
                         {display.replace(/\s*\(AI\)$/, "")}
                         {isAI && <span className="badge">AI</span>}
-                        {index === 0 && (
-                          <span className="top" title="Highest overall score">
-                            <Icon name="trophy" size={14} />
-                          </span>
-                        )}
                         {score.needs_human_review && <small className="meta"> needs review</small>}
                       </span>
                     </Link>

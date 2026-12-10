@@ -40,29 +40,29 @@ from fastapi.responses import JSONResponse  # error responses
 from prometheus_fastapi_instrumentator import Instrumentator  # exposes /metrics for Prometheus
 from sqlalchemy import text  # raw SELECT 1 for the health check
 
-# One router per service package, all mounted into this single process.
-from services.ai_platform.bridge import router as platform_router  # platform sign-in
-from services.ai_platform.deps import router as platform_deps_router  # /v1/deps
-from services.auth.router import router as auth_router  # register/login/profile
-from services.common.config import settings  # host/port, CORS origins, redis switch
-from services.common.db import engine  # disposed on shutdown, probed by /health
-from services.common.errors import DomainError  # mapped to JSON by the handler below
-from services.common.logging import configure_logging  # JSON logs
-from services.common.redis_client import DISABLED as REDIS_DISABLED  # "redis is switched off"
-from services.common.redis_client import close_redis, ping_redis  # shutdown and health
-from services.evaluation.router import router as evaluation_router  # scores and reports
-from services.evaluation.worker import run_worker  # background evaluation worker
-from services.lobby.router import router as lobby_router  # lobby browse/join/ready
-from services.metrics.router import router as metrics_router  # metrics and observer state
-from services.notifications.router import router as notifications_router  # in-app inbox
-from services.observability.router import router as observability_router  # tracing dashboard API
-from services.observer.service import run_observer_loop  # background Observer loop
-from services.practice.router import router as practice_router  # solo practice vs AI personas
-from services.realtime.timer import run_ticker  # background session clock
-from services.realtime.ws import router as realtime_router  # control-plane WebSocket
-from services.session.router import router as session_router  # session lifecycle
-from services.simulation import router as simulation_router  # AI-agent demo sessions
-from services.speech.router import router as speech_router  # audio upload and transcript
+from services.ai_platform.bridge import router as platform_router
+from services.ai_platform.deps import router as platform_deps_router
+from services.auth.router import router as auth_router
+from services.common.config import settings
+from services.common.db import engine
+from services.common.errors import DomainError
+from services.common.logging import configure_logging
+from services.common.redis_client import DISABLED as REDIS_DISABLED
+from services.common.redis_client import close_redis, ping_redis
+from services.evaluation.router import router as evaluation_router
+from services.evaluation.worker import run_worker
+from services.lobby.router import router as lobby_router
+from services.metrics.router import router as metrics_router
+from services.notifications.router import router as notifications_router
+from services.observability.router import router as observability_router
+from services.observer.service import run_observer_loop
+from services.practice.router import router as practice_router
+from services.realtime.timer import run_ticker
+from services.realtime.ws import router as realtime_router
+from services.session.router import router as session_router
+from services.simulation import router as simulation_router
+from services.topics import router as topics_router
+from services.speech.router import router as speech_router
 
 logger = logging.getLogger(__name__)
 
@@ -165,5 +165,6 @@ app.include_router(realtime_router)
 app.include_router(simulation_router)
 app.include_router(practice_router)
 app.include_router(observability_router)
+app.include_router(topics_router)
 app.include_router(platform_router)
 app.include_router(platform_deps_router)

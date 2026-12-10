@@ -2,7 +2,9 @@
 
 /** Building blocks of the Arena: orbs, the round table, the ring clock, notices. */
 
-import type { CSSProperties, ReactNode } from "react";  // style and children types
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+
+import { Icon, type IconName } from "@/app/icons";
 
 import type { TurnNotice } from "@/lib/use-session-socket";  // notice type for interruption toasts
 
@@ -29,6 +31,8 @@ export interface SeatInfo {
   strikes?: number;
   away?: boolean;
   hue?: number;
+  /** Their microphone is off. */
+  muted?: boolean;
 }
 
 /**
@@ -53,30 +57,123 @@ export function Orb({ seat, children }: { seat: SeatInfo; children?: ReactNode }
   );
 }
 
+/** Your own camera, for a room with no media server: it never leaves this device. */
+export function useSelfCamera() {
+  const [stream, setStream] = useState<MediaStream | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const toggle = useCallback(async () => {
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+      setStream(null);
+      return;
+    }
+    try {
+      const next = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      setStream(next);
+      setError(null);
+    } catch {
+      setError("The camera is blocked. Allow it in the browser's address bar, then try again.");
+    }
+  }, [stream]);
+  useEffect(() => () => stream?.getTracks().forEach((t) => t.stop()), [stream]);
+  return { stream, on: Boolean(stream), toggle, error };
+}
+
+export interface SelfVideo {
+  on: boolean;
+  /** A stream to show (a local camera). */
+  stream?: MediaStream | null;
+  /** Or an element the media server attaches your published camera to. */
+  videoRef?: RefObject<HTMLVideoElement | null>;
+}
+
+function SelfVideoEl({ video }: { video: SelfVideo }) {
+  const own = useRef<HTMLVideoElement | null>(null);
+  const ref = video.videoRef ?? own;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || video.videoRef) return;
+    el.srcObject = video.stream ?? null;
+    if (video.stream) void el.play().catch(() => {});
+  }, [video.stream, video.videoRef, ref]);
+  // The avatar gives way only once a picture is really playing.
+  const [live, setLive] = useState(false);
+  useEffect(() => {
+    if (!video.on) setLive(false);
+  }, [video.on]);
+  return (
+    <video
+      ref={ref}
+      className={`mt-video ${video.on ? "" : "mt-video--off"} ${live && video.on ? "mt-video--live" : ""}`}
+      onLoadedData={() => setLive(true)}
+      onEmptied={() => setLive(false)}
+      autoPlay
+      muted
+      playsInline
+    />
+  );
+}
+
 /**
- * Everyone in the room as a tile. There is no video here, so each tile is an
- * avatar; the one holding the floor gets a ring and live level bars. The caption
- * under the grid is whatever was said last.
+ * The meeting: a tile for everyone at the table. A tile shows a camera when
+ * there is one and a large avatar when there is not; the one holding the floor
+ * is outlined and its name chip animates. What was said last runs along the
+ * bottom as a live caption.
  */
 export function RoundTable({
   seats,
   centre,
+  selfVideo,
 }: {
   seats: SeatInfo[];
   centre?: ReactNode;
+  selfVideo?: SelfVideo;
 }) {
   const ordered = [...seats].sort((a, b) => Number(!!b.you) - Number(!!a.you));
+
+  // Other people's cameras arrive from the media server in one hidden holder,
+  // tagged with who they belong to; move each into its owner's tile.
+  const identities = ordered.filter((s) => !s.you).map((s) => s.label).join("|");
+  useEffect(() => {
+    const place = () => {
+      const holder = document.getElementById("remote-media");
+      if (!holder) return;
+      for (const label of identities.split("|").filter(Boolean)) {
+        const slot = document.querySelector<HTMLElement>(`[data-slot="${label}"]`);
+        if (!slot) continue;
+        holder.querySelectorAll<HTMLVideoElement>(`video[data-identity="${label}"]`).forEach((v) => slot.appendChild(v));
+      }
+    };
+    place();
+    const timer = window.setInterval(place, 1500);
+    return () => window.clearInterval(timer);
+  }, [identities]);
+
   return (
-    <div className="stage-wrap">
-      <div className="tiles" data-count={Math.min(ordered.length, 6)}>
-        {ordered.map((seat) => (
-          <div
+    <section className="mt" aria-label="The meeting">
+      <ul className="mt-grid" data-count={Math.min(ordered.length, 6)}>
+        {ordered.map((seat, i) => (
+          <li
             key={seat.label}
-            className={`vtile ${seat.speaking ? "vtile--speaking" : ""} ${seat.away ? "vtile--away" : ""}`}
-            style={{ "--h": seat.hue ?? hueFor(seat.label) } as CSSProperties}
+            className={`mt-tile ${seat.you ? "mt-tile--you" : ""} ${seat.speaking ? "mt-tile--speaking" : ""} ${seat.away ? "mt-tile--away" : ""}`}
+            style={{ "--i": i } as CSSProperties}
           >
-            <Orb seat={seat} />
-            <div className="vtile-label">
+            <div className="mt-media">
+              <span className="mt-avatar" aria-hidden>
+                {seat.name.slice(0, 1).toUpperCase()}
+              </span>
+              {seat.you && selfVideo ? <SelfVideoEl video={selfVideo} /> : <div className="mt-slot" data-slot={seat.label} />}
+            </div>
+            {seat.badge && <span className="mt-ai">{seat.badge}</span>}
+            {(seat.strikes ?? 0) > 0 && (
+              <span className="mt-strike" title="Interruptions made">
+                {seat.strikes}
+              </span>
+            )}
+            <div className="mt-chip">
               {seat.speaking ? (
                 <span className="eq" aria-label="speaking">
                   <i />
@@ -84,19 +181,62 @@ export function RoundTable({
                   <i />
                 </span>
               ) : (
-                <span className="vtile-dot" aria-hidden />
+                <Icon name={seat.muted ? "mic-off" : "mic"} size={14} className={seat.muted ? "mt-muted" : ""} />
               )}
-              <span className="vtile-name">
+              <span className="mt-name">
                 {seat.name}
                 {seat.you ? " (you)" : ""}
               </span>
               {!seat.speaking && seat.sub && <small>{seat.sub}</small>}
             </div>
-          </div>
+          </li>
         ))}
+      </ul>
+      <div className="mt-caption" aria-live="polite">
+        {centre}
       </div>
-      <div className="caption-bar">{centre}</div>
-    </div>
+    </section>
+  );
+}
+
+/** A control in the meeting bar: an icon in a round button, its name under it. */
+export function MeetButton({
+  icon,
+  label,
+  on,
+  danger,
+  primary,
+  warn,
+  disabled,
+  title,
+  onClick,
+}: {
+  icon: IconName;
+  label: string;
+  /** A toggle that is currently on (muted, camera off, hand up). */
+  on?: boolean;
+  danger?: boolean;
+  primary?: boolean;
+  /** When on, show it as a problem (muted, camera off) rather than as selected. */
+  warn?: boolean;
+  disabled?: boolean;
+  title?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`meet-btn ${danger ? "meet-btn--danger" : ""} ${primary ? "meet-btn--primary" : ""} ${warn ? "meet-btn--warn" : ""}`}
+      aria-pressed={on}
+      disabled={disabled}
+      title={title ?? label}
+      onClick={onClick}
+    >
+      <span className="meet-ico">
+        <Icon name={icon} size={20} />
+      </span>
+      <span className="meet-label">{label}</span>
+    </button>
   );
 }
 
@@ -136,9 +276,12 @@ export function RingClock({
 export function Notices({
   notices,
   nameOf,
+  youLabel,
 }: {
   notices: TurnNotice[];
   nameOf: (label: string) => string;
+  /** The viewer's own label. When given, only the viewer's interruptions carry the penalty line. */
+  youLabel?: string;
 }) {
   // Newest few only; each fades out of the list as newer ones push it down.
   return (
@@ -148,7 +291,9 @@ export function Notices({
           {n.kind === "interruption" ? (
             <>
               <b>{nameOf(n.by)}</b> cut in on <b>{nameOf(n.target)}</b>
-              <small>Interrupting costs points. Running penalty: −{n.penalty}</small>
+              {(youLabel === undefined || n.by === youLabel) && (
+                <small>Interrupting costs points. Running penalty: −{n.penalty}</small>
+              )}
             </>
           ) : (
             <>
@@ -215,7 +360,7 @@ function clockOf(seconds: number): string {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
 }
 
-/** Live speaking time for everyone at the table (M14 FR-14.11), in each orb's colour. */
+/** Live speaking time for everyone at the table (M14 FR-14.11): one stacked bar, then who is who. */
 export function FloorBars({
   floor,
   order,
@@ -228,23 +373,22 @@ export function FloorBars({
   const total = order.reduce((sum, label) => sum + (floor[label] ?? 0), 0);
   return (
     <div className="floor" aria-label="Speaking time so far">
-      {order.map((label) => {
-        const seconds = floor[label] ?? 0;
-        const share = total > 0 ? seconds / total : 0;
-        const fill: CSSProperties = {
-          width: `${Math.round(share * 100)}%`,
-          background: `hsl(${hueFor(label)} 70% 62%)`,
-        };
-        return (
-          <div key={label} className="floor-row">
+      <div className="floor-seg" role="presentation">
+        {order.map((label, i) => {
+          const share = total > 0 ? (floor[label] ?? 0) / total : 0;
+          return share > 0 ? <i key={label} style={{ flexGrow: share, "--i": i } as CSSProperties} /> : null;
+        })}
+        {total === 0 && <i style={{ flexGrow: 1, background: "transparent" }} />}
+      </div>
+      <ul className="floor-key">
+        {order.map((label, i) => (
+          <li key={label} style={{ "--i": i } as CSSProperties}>
+            <span className="floor-dot" aria-hidden />
             <span className="floor-name">{nameOf(label)}</span>
-            <span className="floor-bar" role="presentation">
-              <i style={fill} />
-            </span>
-            <span className="floor-num">{clockOf(seconds)}</span>
-          </div>
-        );
-      })}
+            <span className="floor-num">{clockOf(floor[label] ?? 0)}</span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

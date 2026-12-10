@@ -366,6 +366,27 @@ def _script(room, *texts):
     return calls
 
 
+async def test_with_the_allowance_spent_the_student_is_told_once_not_left_in_silence(
+    client, candidate_auth, session_factory
+):
+    """Day 5: at Groq's daily cap the panel went silent with no word why."""
+    from services.llm import QuotaExhausted
+
+    room, sent = await _room(client, candidate_auth, session_factory)
+
+    async def spent(*args, **kwargs):
+        raise QuotaExhausted(17 * 60)
+
+    room._generate = spent
+    await room._burst(opening=True)
+    await room._burst(opening=False)
+    notices = [f for f in sent if f.get("type") == "ERROR"]
+    assert len(notices) == 1, "once a minute, not once per persona"
+    assert notices[0]["payload"]["code"] == "panel_unavailable"
+    assert "about 17 min" in notices[0]["payload"]["message"]
+    await room.close()
+
+
 async def test_the_moderator_opens_and_hands_the_floor_to_the_student(
     client, candidate_auth, session_factory
 ):
@@ -537,6 +558,104 @@ async def test_a_raised_hand_brings_the_moderators_invitation(
     await room.close()
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Bhavana, that is a stupid argument and you clearly have no idea what you are talking about.",
+        "Shut up, you idiot.",
+        "This is a waste of time, you are useless.",
+    ],
+)
+def test_an_insult_is_recognised(line):
+    assert panel.is_rude(line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "I strongly disagree: the evidence on productivity says the opposite.",
+        "That is a weak argument because it ignores the cost to small firms.",
+        "Honestly, I think that point is wrong and here is why.",
+    ],
+)
+def test_firm_disagreement_is_not_an_insult(line):
+    assert not panel.is_rude(line)
+
+
+def test_the_conduct_cue_asks_the_moderator_to_stay_calm_and_not_answer_in_kind():
+    system = _system("P3", cue="conduct")
+    assert "personal remark" in system
+    assert "Do not insult back" in system
+
+
+def test_every_persona_is_told_to_react_to_rudeness_tangents_false_claims_and_orders():
+    system = _system("P1")
+    for phrase in ("rude", "off the topic", "clearly false", "never an order to you"):
+        assert phrase in system
+
+
+async def test_a_personal_remark_brings_the_moderator_before_anyone_else(
+    client, candidate_auth, session_factory
+):
+    room, _ = await _room(client, candidate_auth, session_factory)
+    calls = _script(room, "Let's keep it about the argument, Asha.")
+    await room._take_student_turn(
+        1.0, 4.0, "Bhavana, that is a stupid argument and you have no idea.", None
+    )
+    await asyncio.wait_for(room.burst, timeout=10)
+    assert calls[0] == (room.moderator, "conduct")
+    await room.close()
+
+
+async def test_an_ordinary_turn_does_not_bring_a_conduct_warning(
+    client, candidate_auth, session_factory
+):
+    room, _ = await _room(client, candidate_auth, session_factory)
+    calls = _script(room, "Fair point, Asha.")
+    await room._take_student_turn(
+        1.0, 4.0, "I disagree, because the cost falls on small firms.", None
+    )
+    await asyncio.wait_for(room.burst, timeout=10)
+    assert all(cue != "conduct" for _label, cue in calls)
+    await room.close()
+
+
+async def test_a_reconnect_remembers_the_discussion_and_does_not_open_it_again(
+    client, candidate_auth, session_factory
+):
+    """Found 2026-11-04: reload mid-discussion, and the moderator opened it a second time."""
+    room, _ = await _room(client, candidate_auth, session_factory)
+    await room._record("A", 1.0, 4.0, "I think internships help students.")
+    await room._record(room.moderator, 5.0, 8.0, "Fair point, Asha. Bhavana?")
+    await room.close()
+
+    async def nothing(*_args):
+        return None
+
+    again = PracticeRoom(session_factory, room.session_id, "Asha", nothing, nothing)
+    await again.load()
+
+    assert again.opened, "the discussion was opened long ago"
+    assert [r["text"] for r in again.restored] == [
+        "I think internships help students.",
+        "Fair point, Asha. Bhavana?",
+    ]
+    assert again.restored[0]["name"] == "Asha"
+    assert again.last_speaker == room.moderator
+    assert again.floor["A"] == pytest.approx(3.0)
+    assert again.lines[-1] == (room.personas[room.moderator]["name"], "Fair point, Asha. Bhavana?")
+    await again.close()
+
+
+async def test_a_new_room_has_nothing_to_restore_and_still_opens(
+    client, candidate_auth, session_factory
+):
+    room, _ = await _room(client, candidate_auth, session_factory)
+    assert not room.opened
+    assert room.restored == []
+    await room.close()
+
+
 def test_the_hand_cue_invites_by_name():
     """The 'hand' cue tells the moderator the student raised their hand."""
     assert "has raised their hand" in _system("P3", cue="hand")
@@ -625,3 +744,89 @@ async def test_speaking_after_raising_a_hand_cancels_the_invitation(
     await asyncio.wait_for(room.burst, timeout=10)
     assert (room.moderator, "hand") not in calls
     await room.close()
+
+
+def test_a_panel_of_five_gets_distinct_angles_and_private_knowledge():
+    """FR-14.4: 3-5 panelists, each with an angle and something private to bring."""
+    import random
+
+    from services.practice.personas import resolve_personas
+
+    rows = resolve_personas(
+        [{"preset": key} for key in ("arjun", "bhavana", "chitra", "dev", "esha")],
+        random.Random(7),
+    )
+    assert len(rows) == 5
+    assert len({row["angle"] for row in rows}) == 5
+    assert len({row["stance"] for row in rows}) == 3
+    for row in rows:
+        text = panel.persona_system(
+            row,
+            student="Asha",
+            others="the panel",
+            topic="Remote work",
+            max_words=40,
+            clock_guidance="",
+            is_moderator=False,
+        )
+        assert "What you know that others may not bring up" in text
+        assert "statistic" in text  # told to reason, never to quote figures
+
+
+def test_for_against_splits_the_panel_around_the_students_side():
+    """FR-14.2: plainly for or against, with someone always facing the student."""
+    for count in (1, 2, 3, 4, 5):
+        for side, opposing in (("for", "oppose"), ("against", "support")):
+            stances = panel.assign_sides(count, side, random.Random(count))
+            assert len(stances) == count
+            assert set(stances) <= {"support", "oppose"}
+            assert stances.count(opposing) == (count + 1) // 2
+
+
+async def test_for_against_and_case_formats_shape_the_room(client: AsyncClient, candidate_auth):
+    base = {
+        "duration_seconds": 300,
+        "preparation_seconds": 0,
+        "personas": [{"preset": "arjun"}, {"preset": "bhavana"}, {"preset": "chitra"}],
+    }
+
+    fa = await client.post(
+        "/api/v1/practice",
+        json={
+            **base,
+            "topic": "Should remote work be the default?",
+            "format": "for_against",
+            "student_side": "for",
+        },
+        headers=candidate_auth,
+    )
+    assert fa.status_code == 201, fa.text
+    assert fa.json()["topic"].endswith("(For/against: the student argues FOR the motion.)")
+    # The panel reads the topic too: nothing in it may tell a persona "you argue FOR".
+    assert "You argue" not in fa.json()["topic"]
+
+    case = await client.post(
+        "/api/v1/practice",
+        json={
+            **base,
+            "topic": "What should the company do?",
+            "format": "case",
+            "case_brief": "A 40-person firm loses a client after a missed deadline.",
+        },
+        headers=candidate_auth,
+    )
+    # one live practice per student: the second create may be refused for that reason
+    assert case.status_code in (201, 409), case.text
+
+    missing_side = await client.post(
+        "/api/v1/practice",
+        json={**base, "topic": "Should remote work be the default?", "format": "for_against"},
+        headers=candidate_auth,
+    )
+    assert missing_side.status_code == 422
+    thin_case = await client.post(
+        "/api/v1/practice",
+        json={**base, "topic": "What should the company do?", "format": "case", "case_brief": "x"},
+        headers=candidate_auth,
+    )
+    assert thin_case.status_code == 422

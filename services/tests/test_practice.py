@@ -296,3 +296,194 @@ def test_time_checks_are_owed_once_each():
     assert clock.time_check_due(clock.timing_for(500, 600), done) == "wrap"
     assert clock.time_check_due(clock.timing_for(585, 600), done) is None  # final: just close
     assert clock.remaining_phrase(clock.timing_for(420, 600)) == "about 3 minutes"
+# --- fixes from the 2026-11-05 live test --------------------------------------------
+
+
+async def test_addressed_matches_exact_and_close_spellings_but_not_other_words(
+    client: AsyncClient, candidate_auth: dict, session_factory
+):
+    session = await _live_practice(client, candidate_auth)
+    room, _ = _room(session_factory, session["id"])
+    await room.load()  # P1 = Arjun, P2 = Bhavana
+    assert room._addressed("Bhavana, what do you think?") == "P2"
+    assert room._addressed("What about you, Bhavna?") == "P2"  # recogniser bent the name
+    assert room._addressed("I had a banana for breakfast") is None
+    assert room._addressed("Arjun, you first", exclude="P1") is None  # never address yourself
+    assert "Bhavana" in room._stt_hint() and "Asha" in room._stt_hint()
+    await room.close()
+
+
+async def test_a_persona_asked_by_name_answers_next(
+    client: AsyncClient, candidate_auth: dict, session_factory, monkeypatch
+):
+    set_tts_provider(StubTTS())
+    session = await _live_practice(client, candidate_auth)
+    room, _ = _room(session_factory, session["id"])
+    await room.load()
+
+    async def fake_generate(persona, when, cue=None, target="", repeated=""):
+        if persona["name"] == "Arjun":
+            return engine.Line(
+                speak=True, text="Bhavana, what is your view on that?", is_conclusion=False
+            )
+        return engine.Line(speak=True, text="Here is my view.", is_conclusion=False)
+
+    monkeypatch.setattr(room, "_generate", fake_generate)
+    monkeypatch.setattr(engine.random, "random", lambda: 0.99)  # the random chain would stop
+    room._start_burst(addressed="P1")
+    await asyncio.wait_for(room.burst, timeout=10)
+    assert [who for who, _ in room.lines] == ["Arjun", "Bhavana"]
+    await room.close()
+
+
+async def test_persona_prompt_has_the_ground_rules_and_the_students_earlier_points(
+    client: AsyncClient, candidate_auth: dict, session_factory, monkeypatch
+):
+    from services.practice import timing as t
+
+    session = await _live_practice(client, candidate_auth)
+    room, _ = _room(session_factory, session["id"], name="Asha")
+    await room.load()
+    seen: dict = {}
+
+    class Result:
+        raw_text = "Fair enough."
+        model = "fake"
+        output_tokens = 3
+
+    class FakeProvider:
+        async def complete_text(self, *, system, prompt, max_tokens):
+            seen["system"], seen["prompt"] = system, prompt
+            return Result()
+
+    monkeypatch.setattr(engine, "get_persona_llm_provider", lambda: FakeProvider())
+    room.lines = [("Asha", "My commute dividend point: four hours saved a day.")]
+    for i in range(20):  # push the early point out of the 16-line window
+        room.lines.append(("Arjun" if i % 2 else "Bhavana", f"filler line {i}"))
+    room.lines += [("Asha", "second point"), ("Asha", "third point"), ("Asha", "fourth point")]
+    await room._generate(room.personas["P1"], t.timing_for(60, 300))
+    assert "Never invent evidence" in seen["system"]
+    assert "commute dividend" in seen["prompt"]  # kept although it left the window
+    await room.close()
+
+
+async def test_whisper_falls_back_to_cpu_when_cuda_is_unusable():
+    from services.speech.stt import WhisperSTT
+
+    class Seg:
+        start, end, text, avg_logprob = 0.0, 1.0, " Hello Bhavana.", -0.2
+
+    class Info:
+        language = "en"
+
+    class FakeModel:
+        def __init__(self, broken: bool):
+            self.broken, self.prompt = broken, None
+
+        def transcribe(self, _audio, **kwargs):
+            if self.broken:
+                raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+            self.prompt = kwargs.get("initial_prompt")
+            return [Seg()], Info()
+
+    stt = WhisperSTT()
+    models: list[FakeModel] = []
+
+    async def fake_get_model():
+        model = FakeModel(broken=stt._device != "cpu")
+        models.append(model)
+        return model
+
+    stt._get_model = fake_get_model  # type: ignore[method-assign]
+    result = await stt.transcribe(b"audio", hint="Group discussion. Bhavana.")
+    assert result.utterances[0].text == "Hello Bhavana."
+    assert stt._device == "cpu" and len(models) == 2
+    assert models[1].prompt == "Group discussion. Bhavana."
+
+
+# --- FR-14.17: replaying a missed moment ----------------------------------------
+
+
+class _AudioTTS:
+    name = "fake"
+    mp3_bytes_per_second = 16_000
+    produces_audio = True
+
+    async def stream(self, text: str, voice_id: str):
+        yield b"ID3"
+        yield text.encode()
+
+
+async def _seed_line(session_factory, session_id, label: str, start: float, text: str) -> None:
+    from services.speech import repository as speech_repo
+    from services.speech.models import TranscriptSegmentRow
+
+    async with session_factory() as db:
+        await speech_repo.add_segment(
+            db,
+            TranscriptSegmentRow(
+                session_id=uuid.UUID(session_id),
+                candidate_label=label,
+                start=start,
+                end=start + 5,
+                text=text,
+                confidence=0.9,
+            ),
+        )
+        await db.commit()
+
+
+async def test_a_panel_line_can_be_replayed_in_its_speakers_voice(
+    client: AsyncClient, candidate_auth: dict, second_candidate: dict, session_factory
+):
+    created = await client.post("/api/v1/practice", json=PRACTICE, headers=candidate_auth)
+    sid = created.json()["id"]
+    await _seed_line(session_factory, sid, "P1", 4.0, "Asha, what is your take first?")
+    await _seed_line(session_factory, sid, "A", 9.0, "I think so.")
+
+    set_tts_provider(_AudioTTS())
+    try:
+        ok = await client.get(
+            f"/api/v1/practice/{sid}/moment-audio", params={"seconds": 4.2}, headers=candidate_auth
+        )
+        assert ok.status_code == 200
+        assert ok.headers["content-type"] == "audio/mpeg"
+        assert b"Asha, what is your take first?" in ok.content
+
+        # the student's own line is never synthesised
+        own = await client.get(
+            f"/api/v1/practice/{sid}/moment-audio", params={"seconds": 9.0}, headers=candidate_auth
+        )
+        assert own.status_code == 404
+        # nothing was said then
+        none = await client.get(
+            f"/api/v1/practice/{sid}/moment-audio", params={"seconds": 50}, headers=candidate_auth
+        )
+        assert none.status_code == 404
+        # someone else's session
+        other = await client.get(
+            f"/api/v1/practice/{sid}/moment-audio",
+            params={"seconds": 4.0},
+            headers=second_candidate,
+        )
+        assert other.status_code == 404
+    finally:
+        set_tts_provider(StubTTS())
+
+
+async def test_with_no_voice_service_the_replay_returns_text_for_the_browser(
+    client: AsyncClient, candidate_auth: dict, session_factory
+):
+    created = await client.post("/api/v1/practice", json=PRACTICE, headers=candidate_auth)
+    sid = created.json()["id"]
+    await _seed_line(session_factory, sid, "P2", 12.0, "Do you agree with Arjun?")
+    set_tts_provider(StubTTS())
+    response = await client.get(
+        f"/api/v1/practice/{sid}/moment-audio", params={"seconds": 12}, headers=candidate_auth
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "text": "Do you agree with Arjun?",
+        "speaker": "Bhavana",
+        "audio": False,
+    }

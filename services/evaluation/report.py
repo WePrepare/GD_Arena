@@ -39,8 +39,9 @@ import re  # sentence splitting and text clean-up
 from dataclasses import asdict, dataclass, field  # report containers and dict export
 
 from services.common.contracts import CandidateMetrics, EvaluationOutput, RollingState
-from services.evaluation.aggregator import AggregatedScore  # computed scores to present
-from services.metrics.engine import SessionMetrics  # measured numbers shown in the report
+from services.evaluation.aggregator import AggregatedScore
+from services.evaluation.spec_dimensions import spec_dimensions
+from services.metrics.engine import SessionMetrics
 
 # Design §34: who held the floor, and who barely did.
 DOMINANT_SHARE = 0.30
@@ -87,6 +88,8 @@ class CandidateReport:
     entry_moments: list[dict] = field(default_factory=list)
     # Change against the candidate's own earlier sessions (coaching only, see progress.py).
     progress: dict = field(default_factory=dict)
+    # FR-14.15: the spec's six contribution measures, counted in code, each with its basis.
+    spec_dimensions: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         """The report as a plain dict for storage and the API."""
@@ -107,6 +110,10 @@ class GroupReport:
     turning_point: str
     unresolved_questions: list[str]
     participation: dict[str, float]
+    # FR-14.16: per candidate, an index and whether a big share was leading or bulldozing.
+    domination: dict[str, dict] = field(default_factory=dict)
+    # FR-14.14: typed edges between contributions (answer, challenge, support, extend, new).
+    discourse_graph: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         """The group report as a plain dict for storage and the API."""
@@ -130,6 +137,10 @@ def _rank_evidence(outputs: list[EvaluationOutput]) -> list[dict]:
     return sorted(items, key=lambda i: (-i["confidence"], i["timestamp"]))
 
 
+# FR-14.17: how long after being named a candidate has to reply before it counts as missed.
+ENTRY_GRACE_SECONDS = 12.0
+
+
 def _clock(seconds: float) -> str:
     """Format seconds as m:ss."""
     # Clamp negatives to zero so a bad timestamp can't print "-1:-5".
@@ -151,21 +162,53 @@ def entry_moments(
     if len(first) < 2:
         return []
     named = re.compile(rf"\b{re.escape(first)}\b", re.IGNORECASE)
-    # Every line by someone else that mentions them by name is a potential opening.
-    return [
-        {
-            "timestamp": _clock(segment.start),
-            "speaker": speaker_names.get(segment.candidate_id, segment.candidate_id),
-            "line": segment.text,
-            # The invitation itself: the sentence that names them.
-            "quote": next(
-                (s for s in re.split(r"(?<=[.!?])\s+", segment.text) if named.search(s)),
-                segment.text,
-            ),
-        }
-        for segment in segments
-        if segment.candidate_id != candidate_label and named.search(segment.text or "")
-    ]
+    ordered = sorted(segments, key=lambda s: s.start)
+    moments = []
+    for segment in ordered:
+        if segment.candidate_id == candidate_label or not named.search(segment.text or ""):
+            continue
+        # The sentence that names them. Only an invitation counts — a question to
+        # them, or a line that opens on their name — not a passing mention such as
+        # "building on Asha's point", which offers them nothing (Day 5 review).
+        quote = next(
+            (s for s in re.split(r"(?<=[.!?।])\s+", segment.text) if named.search(s)),
+            segment.text,
+        )
+        bare = quote.strip().lstrip("\"'“‘(")
+        if not (bare.rstrip(" \"'”’)").endswith("?") or named.match(bare)):
+            continue
+        moments.append(
+            {
+                "timestamp": _clock(segment.start),
+                "seconds": round(float(segment.start), 2),
+                "speaker": speaker_names.get(segment.candidate_id, segment.candidate_id),
+                "line": segment.text,
+                "quote": quote,
+                # FR-14.17: did they take it?
+                "missed": not _took_the_floor(ordered, segment, candidate_label),
+            }
+        )
+    return moments
+
+
+def _took_the_floor(ordered: list, invitation, label: str) -> bool:
+    """Whether the candidate answered an invitation before the floor moved on.
+
+    Taken if theirs is the next voice after it — however long they took, so a
+    typed reply, or a spoken one waiting on transcription, is not "missed" — or
+    if they came in within the grace window even though someone else did too.
+    """
+    after = [s for s in ordered if s is not invitation and s.start >= invitation.end - 1.0]
+    for segment in after:
+        if segment.candidate_id == label:
+            return True
+        if segment.candidate_id != invitation.candidate_id:
+            # Someone else spoke first: taken only if they too came in at once.
+            return any(
+                s.candidate_id == label and s.start <= invitation.end + ENTRY_GRACE_SECONDS
+                for s in after
+            )
+    return False
 
 
 def _quoted(line: str, words: int = 20) -> str:
@@ -217,6 +260,15 @@ def _metric_observations(
             "you have a view on."
         )
         lines.extend(_moment_lines(moments, 2))
+    missed = [m for m in moments if m.get("missed")]
+    if missed and metrics.turns > 0:
+        first_miss = missed[0]
+        lines.append(
+            f"{len(missed)} time{'s' if len(missed) > 1 else ''} someone turned to you and the "
+            f"floor moved on. At {first_miss['timestamp']}, {first_miss['speaker']} said: "
+            f'"{_quoted(first_miss.get("quote") or first_miss["line"])}" — answer straight '
+            "away, even briefly, and the opening is yours."
+        )
     # Repeated interruptions.
     if metrics.interruptions >= 3:
         lines.append(
@@ -246,6 +298,7 @@ def build_candidate_report(
     metrics: CandidateMetrics,
     synthesis: dict | None = None,
     moments: list[dict] | None = None,
+    segments: list | None = None,
 ) -> CandidateReport:
     """FR-29 + FR-30. `moments`: where someone turned to this candidate by name."""
     by_dimension = {output.dimension: output for output in outputs}
@@ -293,6 +346,9 @@ def build_candidate_report(
             penalty=score.penalty,
             interruption_times=score.interruption_times,
             entry_moments=moments or [],
+            spec_dimensions=spec_dimensions(
+                candidate_label, metrics, moments or [], segments or []
+            ),
         )
 
     # Build the short plain-English summary paragraph, one sentence per fact.
@@ -327,6 +383,7 @@ def build_candidate_report(
         penalty=score.penalty,
         interruption_times=score.interruption_times,
         entry_moments=moments or [],
+        spec_dimensions=spec_dimensions(candidate_label, metrics, moments or [], segments or []),
     )
 
 
@@ -395,4 +452,5 @@ def build_group_report(
         participation={
             label: round(m.participation_ratio, 4) for label, m in metrics.per_candidate.items()
         },
+        domination=metrics.domination(),
     )

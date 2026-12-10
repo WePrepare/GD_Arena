@@ -213,6 +213,8 @@ export interface EvaluationStatus {
   error: string | null;
   queued_at: string;
   completed_at: string | null;
+  /** Set while the report waits for the model allowance; it runs again by itself. */
+  retry_after?: string | null;
 }
 
 /** A timestamped quote or observation backing a score. */
@@ -276,6 +278,19 @@ export interface CandidateReportBody {
   /** Points deducted for interrupting, and when each interruption happened (s). */
   penalty?: number;
   interruption_times?: number[];
+  /** Moments someone turned to this candidate by name; `missed` = the floor moved on. */
+  entry_moments?: EntryMoment[];
+  /** FR-14.15: the spec's six contribution measures, counted from the transcript. */
+  spec_dimensions?: Record<string, SpecMeasure>;
+}
+
+export interface EntryMoment {
+  timestamp: string;
+  seconds: number;
+  speaker: string;
+  line: string;
+  quote: string;
+  missed: boolean;
 }
 
 /** One open lobby in the public browser. */
@@ -325,6 +340,26 @@ export interface GroupReportBody {
   participation: Record<string, number>;
   agent_conflicts?: string[];
   agent_failures?: string[];
+  /** FR-14.16: per speaker, leading versus bulldozing, all counted in code. */
+  domination?: Record<string, DominationEntry>;
+  /** FR-14.14: contributions linked by how each answers another. */
+  discourse_graph?: { counts: Record<string, number> };
+  /** Label -> name, AI panelists included. */
+  names?: Record<string, string>;
+}
+
+export interface DominationEntry {
+  index: number;
+  kind: "leading" | "bulldozing" | "balanced";
+  floor_share: number;
+  interrupt_rate: number;
+  uptake: number;
+}
+
+/** FR-14.15: one of the six contribution measures; `score` null = not measured. */
+export interface SpecMeasure {
+  score: number | null;
+  basis: string;
 }
 
 /** A stored report wrapper; `body` is the candidate or group report. */
@@ -356,6 +391,8 @@ export interface HistoryOut {
     overall: number;
     dimensions: Record<string, number>;
     created_at: string;
+    needs_review?: boolean;
+    incomplete?: boolean;
   }[];
 }
 
