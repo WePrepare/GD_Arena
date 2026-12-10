@@ -691,7 +691,9 @@ class PracticeRoom:
                 # The student named nobody; the persona who was just asked answers.
                 addressed = self.pending_address
             self.pending_address = None
-            if when is not None and when.phase != clock.OVER:
+            # A wrapped-up discussion gets no reply, so none is written for one.
+            over = when is None or when.phase == clock.OVER
+            if not over and not (self.concluded and when.converging):
                 first = self._first_turn(addressed, opening, when)
                 if first[0] is not None and not self.user_active:
                     early = asyncio.create_task(
