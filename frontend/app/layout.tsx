@@ -14,7 +14,7 @@ import "./theme.css";  // dark theme, loaded last so its tokens win
 
 /** Page title and description for every route. */
 export const metadata: Metadata = {
-  title: "GD Platform",
+  title: "WePrepare",
   description: "Group Discussion platform with agentic AI evaluation — local development",
   icons: { icon: "/favicon.png" },
 };

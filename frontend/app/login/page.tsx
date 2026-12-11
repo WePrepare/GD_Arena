@@ -34,7 +34,7 @@ export default function LoginPage() {
   return (
     <div className="card card--narrow">
       <h1>Sign in</h1>
-      <p className="subtitle">GD Platform — local development</p>
+      <p className="subtitle">WePrepare — local development</p>
 
       {error && <div className="alert alert--error">{error}</div>}
 
