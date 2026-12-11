@@ -1,0 +1,17 @@
+{
+  "name": "remote_work",
+  "topic": "Should companies make remote work the default?",
+  "gd_type": "general",
+  "duration_seconds": 240,
+  "note": "A synthetic example. Replace or extend with real, human-rated sessions.",
+  "segments": [
+    {"speaker": "A", "start": 2, "end": 18, "text": "I think remote work should be the default, because two hours of commuting every day is time people could spend working or resting."},
+    {"speaker": "B", "start": 20, "end": 34, "text": "Building on that, the saving is real, but new joiners learn by overhearing seniors, so a default needs fixed days for mentoring."},
+    {"speaker": "C", "start": 36, "end": 40, "text": "Yes, I agree."},
+    {"speaker": "A", "start": 44, "end": 62, "text": "That mentoring point matters. We could keep remote as the default and ask teams with new joiners to meet two days a week."},
+    {"speaker": "B", "start": 70, "end": 90, "text": "We have not heard how this works for people without a quiet room at home. A default should include an office for anyone who wants it."},
+    {"speaker": "C", "start": 95, "end": 99, "text": "Remote is good."},
+    {"speaker": "B", "start": 200, "end": 225, "text": "To close: we mostly agree on remote by default, with an office open to all and set mentoring days. We did not settle who pays for equipment."}
+  ],
+  "expect_order": ["B", "A", "C"]
+}
