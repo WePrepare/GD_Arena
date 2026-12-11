@@ -335,11 +335,13 @@ export default function LobbyPage() {
             </form>
           </section>
 
-          <AgentsPanel
-            sessionId={id}
-            seatsLeft={lobby.capacity - lobby.occupancy}
-            onAdded={() => void load()}
-          />
+          {!session.fill_with_ai && (
+            <AgentsPanel
+              sessionId={id}
+              seatsLeft={lobby.capacity - lobby.occupancy}
+              onAdded={() => void load()}
+            />
+          )}
         </div>
       )}
     </div>

@@ -121,7 +121,7 @@ export function ReadyCheck({ video, sessionId }: { video: boolean; sessionId: st
           </li>
           <li>
             <label>
-              <input type="checkbox" checked={headphones} onChange={(e) => setHeadphones(e.target.checked)} /> I am
+              <input type="checkbox" style={{ width: "auto" }} checked={headphones} onChange={(e) => setHeadphones(e.target.checked)} /> I am
               wearing headphones
             </label>
             <strong>{headphones ? "good" : "AI voices may echo without them"}</strong>

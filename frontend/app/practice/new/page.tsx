@@ -323,7 +323,7 @@ export default function NewPracticePage() {
             </span>
           </p>
           <label className="gdset-deep-note">
-            <input type="checkbox" checked={assessed} onChange={(e) => setAssessed(e.target.checked)} />
+            <input type="checkbox" style={{ width: "auto" }} checked={assessed} onChange={(e) => setAssessed(e.target.checked)} />
             <span>Assessed, like a placement drive: no hints and no retries.</span>
           </label>
           <div className="gdset-deep-go">
