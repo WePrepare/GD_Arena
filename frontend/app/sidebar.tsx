@@ -22,6 +22,7 @@ const MAIN_NAV: { href: string; label: string; icon: IconName; match: (p: string
     icon: "users",
     match: (p) => p === "/" || p.startsWith("/sessions") || p.startsWith("/lobby/") || p.startsWith("/room"),
   },
+  { href: "/coach", label: "Coach", icon: "target", match: (p) => p === "/coach" },
   { href: "/lobbies", label: "Lobbies", icon: "grid", match: (p) => p === "/lobbies" },
   { href: "/practice/new", label: "AI practice", icon: "bot", match: (p) => p.startsWith("/practice") },
   {
@@ -158,6 +159,12 @@ export function Sidebar() {
             <strong>{user.full_name}</strong>
             <span className="meta">{user.role}</span>
             <Link href="/profile">Profile</Link>
+            <Link href="/privacy">Your data</Link>
+            <Link href="/slots">Booked discussions</Link>
+            {(user.role === "placement_officer" || user.role === "admin") && (
+              <Link href="/placement">Batch readiness</Link>
+            )}
+            {(user.role === "reviewer" || user.role === "admin") && <Link href="/briefs">Fact briefs</Link>}
             {user.role !== "candidate" && <Link href="/observability">Observability</Link>}
             <button type="button" className="secondary" onClick={handleSignOut}>
               Sign out

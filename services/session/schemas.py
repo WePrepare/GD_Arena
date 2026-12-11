@@ -155,6 +155,10 @@ class SessionOut(BaseModel):
     ended_at: datetime | None
     created_at: datetime
     participants: list[ParticipantOut] = Field(default_factory=list)
+    fill_with_ai: bool = False
+    room_format: str = "open"
+    assessed: bool = False
+    ai_seats: list[dict] = Field(default_factory=list)
 
 
 class SessionSummary(BaseModel):

@@ -33,7 +33,9 @@ async def score(case: dict) -> dict[str, float]:
         )
         for s in case["segments"]
     ]
-    spans = [SpeakerSpan(candidate_label=s.candidate_id, start=s.start, end=s.end) for s in segments]
+    spans = [
+        SpeakerSpan(candidate_label=s.candidate_id, start=s.start, end=s.end) for s in segments
+    ]
     labels = sorted({s.candidate_id for s in segments})
     final = await run_graph(
         session_id=f"golden-{case['name']}",

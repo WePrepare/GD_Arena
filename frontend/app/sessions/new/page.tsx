@@ -74,6 +74,8 @@ export default function NewSessionPage() {
     preparation_minutes: 2,
     video_required: true,
     recording_enabled: false,
+    fill_with_ai: false,
+    fishbowl: false,
   });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -106,6 +108,8 @@ export default function NewSessionPage() {
         preparation_seconds: Number(form.preparation_minutes) * 60,
         video_required: form.video_required,
         recording_enabled: form.recording_enabled,
+        fill_with_ai: form.fill_with_ai,
+        room_format: form.fill_with_ai && form.fishbowl ? "fishbowl" : "open",
       });
       router.push(`/lobby/${created.id}`);
     } catch (err) {
@@ -278,6 +282,32 @@ export default function NewSessionPage() {
                   onChange={(e) => setForm({ ...form, recording_enabled: e.target.checked })}
                 />
               </label>
+              <label className="switch-row">
+                <span>
+                  <strong>Fill empty seats with AI</strong>
+                  <small>AI participants join, and leave as people arrive.</small>
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={form.fill_with_ai}
+                  onChange={(e) => setForm({ ...form, fill_with_ai: e.target.checked })}
+                />
+              </label>
+              {form.fill_with_ai && (
+                <label className="switch-row">
+                  <span>
+                    <strong>Fishbowl</strong>
+                    <small>Half speak while half listen, then they swap.</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={form.fishbowl}
+                    onChange={(e) => setForm({ ...form, fishbowl: e.target.checked })}
+                  />
+                </label>
+              )}
             </div>
           </section>
         </div>

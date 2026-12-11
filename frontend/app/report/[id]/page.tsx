@@ -13,6 +13,7 @@ import Link from "next/link";  // client-side navigation link
 import { useParams, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";  // state, effects and stable callbacks
 
+import { CoachingCard } from "./coaching";
 import { Icon } from "@/app/icons";  // icon set
 import { AnimatedBar, ScoreRing, Skeleton } from "@/app/motion";
 import { ApiError, evaluation, momentReplay, sessions } from "@/lib/api";
@@ -178,6 +179,8 @@ export default function ReportPage() {
           </div>
         )}
       </div>
+
+      {report && !candidate && <CoachingCard sessionId={id} body={report.body} />}
 
       <div className="no-print stack">
         {isHost && group && <GroupReportCard body={group.body} />}

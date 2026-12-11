@@ -242,6 +242,7 @@ class PanelRoom:
             await self._log(
                 eventlog.Kind.SEAT, actor=label, data={"left": persona["name"]}
             )
+            await self.media.tell({"type": "SEAT_LEFT", "label": label})
 
     async def rotate(self) -> None:
         """Fishbowl: tell everyone who is in the middle when it changes."""

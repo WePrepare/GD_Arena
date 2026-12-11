@@ -138,6 +138,13 @@ class GDSession(Base):
     fill_with_ai: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # "open" or "fishbowl" (needs the panel worker).
     room_format: Mapped[str] = mapped_column(String(16), default="open", nullable=False)
+
+    @property
+    def ai_seats(self) -> list[dict]:
+        """The AI panel in a human room, without their prompts."""
+        if not self.fill_with_ai:
+            return []
+        return [{"label": p["label"], "name": p["name"]} for p in self.personas or []]
     college_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     parent_session_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     retry_from_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)

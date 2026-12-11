@@ -79,6 +79,10 @@ export interface GDSession {
   ended_at: string | null;
   created_at: string;
   participants: Participant[];
+  fill_with_ai?: boolean;
+  room_format?: "open" | "fishbowl";
+  assessed?: boolean;
+  ai_seats?: { label: string; name: string }[];
 }
 
 /** Compact session row for lists. */

@@ -12,7 +12,8 @@
 import { useParams, useRouter } from "next/navigation";  // read the id; navigate into the room
 import { useCallback, useEffect, useState } from "react";  // state, effects and stable callbacks
 
-import { AgentsPanel } from "@/app/agents-panel";  // host panel for AI participants
+import { AgentsPanel } from "@/app/agents-panel";
+import { ReadyCheck } from "@/app/ready-check";  // host panel for AI participants
 import { Icon } from "@/app/icons";  // icon set
 import { Skeleton } from "@/app/motion";  // loading skeleton
 import { hueFor } from "@/app/immersive/parts";  // stable colour per participant
@@ -262,6 +263,8 @@ export default function LobbyPage() {
           does not block the start.
         </p>
       </section>
+
+      {me && <ReadyCheck video={session.video_required} sessionId={id} />}
 
       <section className="card">
         <div className="row row--wrap">

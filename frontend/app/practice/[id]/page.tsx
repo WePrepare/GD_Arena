@@ -146,6 +146,11 @@ export default function PracticeRoomPage() {
             )
           }
         />
+        {room.nudge && (
+          <p className="alert alert--ok" role="status">
+            Only you see this: {room.nudge}
+          </p>
+        )}
         <Notices notices={room.notices} nameOf={nameOf} youLabel="A" />
       </div>
 

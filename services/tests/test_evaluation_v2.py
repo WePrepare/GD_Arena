@@ -180,7 +180,8 @@ def test_the_director_targets_the_weakest_skill_within_the_chosen_level():
 async def test_the_golden_sessions_pass_only_in_the_expected_order(monkeypatch):
     from services.evaluation import golden_run
 
-    for scores, passes in (({"B": 80, "A": 70, "C": 30}, True), ({"C": 80, "A": 70, "B": 3}, False)):
+    cases = (({"B": 80, "A": 70, "C": 30}, True), ({"C": 80, "A": 70, "B": 3}, False))
+    for scores, passes in cases:
 
         async def fake(case, scores=scores):
             return scores

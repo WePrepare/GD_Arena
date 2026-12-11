@@ -32,6 +32,7 @@ import { Icon, type IconName } from "@/app/icons";  // icon set
 import { ObserverCard } from "@/app/observer-card";  // live Observer notes tab
 import { ApiError, sessions } from "@/lib/api";  // session calls and error type
 import { useAuth } from "@/lib/auth-context";  // current user
+import { useDuck } from "@/lib/use-duck";
 import { useMediaRoom } from "@/lib/use-media-room";  // LiveKit room + recording hook
 import { useAgentVoicesMuted } from "@/lib/agent-audio";  // mute AI voices
 import { useSessionSocket } from "@/lib/use-session-socket";  // control-plane WebSocket hook
@@ -98,22 +99,31 @@ export default function RoomPage() {
 
   const media = useMediaRoom(id ?? null, credentials, {
     video: session?.video_required ?? true,
-    startedAt: observing ? null : startedAt,
+    // With AI seats the panel worker records the room, so the browser uploads nothing.
+    startedAt: observing || session?.fill_with_ai ? null : startedAt,
     publish: !observing,
   });
 
   // Live transcript: fetched once the discussion is running, then refetched
   // whenever the server announces a newly transcribed window.
+  useDuck(Boolean(session?.fill_with_ai) && !observing && isLive);
+
+  // The panel is cast when the room opens, after the session was first loaded.
+  const caption = media.caption;
+  useEffect(() => {
+    if (caption && !session?.ai_seats?.some((s) => s.label === caption.label)) void load();
+  }, [caption, session?.ai_seats, load]);
+
   const [transcript, setTranscript] = useState<TranscriptOut | null>(null);
   const latestFrame = socket.events[0];
   useEffect(() => {
     if (!isLive) return;
-    if (transcript && latestFrame?.type !== "TRANSCRIPT_APPENDED") return;
+    if (transcript && !session?.fill_with_ai && latestFrame?.type !== "TRANSCRIPT_APPENDED") return;
     sessions
       .transcript(id)
       .then(setTranscript)
       .catch(() => {}); // Display-only; the report shows the full transcript later.
-  }, [isLive, latestFrame, id]);
+  }, [isLive, latestFrame, caption, id]);
 
   // Keep the feed pinned to the newest line.
   const lineCount = transcript?.lines.length ?? 0;
@@ -168,6 +178,17 @@ export default function RoomPage() {
       sub: participant.state === "DISCONNECTED" ? "away" : "listening",
     };
   });
+  for (const ai of session.ai_seats ?? []) {
+    if (media.leftSeats.includes(ai.label)) continue;
+    seats.push({
+      label: ai.label,
+      name: ai.name,
+      you: false,
+      badge: "AI",
+      speaking: caption?.label === ai.label && media.activeSpeakers.length > 0,
+      sub: "listening",
+    });
+  }
   const names = new Map(seats.map((s) => [s.label, s.name]));
   const nameOf = (label: string) => names.get(label) ?? label;
 
@@ -207,7 +228,12 @@ export default function RoomPage() {
             seats={seats}
             selfVideo={!observing ? { on: media.cameraEnabled, videoRef: media.localVideoRef } : undefined}
             centre={
-              latest ? (
+              caption ? (
+                <>
+                  <span className="caption-who">{nameOf(caption.label)}</span>
+                  <span className="caption-now" aria-live="polite">{caption.text}</span>
+                </>
+              ) : latest ? (
                 <>
                   <span className="caption-who">{nameOf(latest.candidate_label)}</span>
                   <span className="caption-now">{latest.text}</span>
@@ -223,6 +249,14 @@ export default function RoomPage() {
               )
             }
           />
+          {media.inner && (
+            <p className="alert alert--ok" role="status">
+              Fishbowl:{" "}
+              {socket.you && media.inner.includes(socket.you)
+                ? "you are in the middle now. Speak."
+                : `listen for now. In the middle: ${media.inner.map(nameOf).join(", ")}.`}
+            </p>
+          )}
           <Notices notices={socket.notices} nameOf={nameOf} />
           <IdeasStrip ideas={socket.ideas} />
           {(isLive || Object.keys(socket.floor).length > 0) && (

@@ -111,6 +111,7 @@ export function usePractice(sessionId: string | null) {
   const [typing, setTyping] = useState(() => typedBefore(sessionId));
   // The connection dropped and is being retried (the page says so; before this it stayed silent).
   const [reconnecting, setReconnecting] = useState(false);
+  const [nudge, setNudge] = useState<string | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const liveRef = useRef(false);
@@ -287,6 +288,10 @@ export function usePractice(sessionId: string | null) {
           // Heard this time: "please say it again" no longer applies.
           setCore((prev) => (prev.error ? { ...prev, error: null } : prev));
           break;
+        case "NUDGE":
+          setNudge(String(frame.payload.text));
+          window.setTimeout(() => setNudge(null), 8000);
+          return;
         case "PERSONA_AUDIO_FALLBACK":
           if (pendingRef.current) pendingRef.current.audio = false;
           return;
@@ -542,6 +547,7 @@ export function usePractice(sessionId: string | null) {
     muted,
     typing,
     reconnecting,
+    nudge,
     start,
     startTyped,
     sendText,

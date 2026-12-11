@@ -33,7 +33,7 @@ const ACCESS_KEY = "gd.access_token";
 const REFRESH_KEY = "gd.refresh_token";
 
 /** Account role as returned by the API. */
-export type Role = "candidate" | "host" | "admin";
+export type Role = "candidate" | "host" | "admin" | "placement_officer" | "reviewer";
 /** Self-declared career stage on the profile. */
 export type ExperienceLevel = "student" | "entry" | "mid" | "senior";
 
@@ -300,6 +300,8 @@ export const sessions = {
     preparation_seconds?: number;
     video_required?: boolean;
     recording_enabled?: boolean;
+    fill_with_ai?: boolean;
+    room_format?: "open" | "fishbowl";
   }) => request<GDSession>("/api/v1/sessions", { method: "POST", body, auth: true }),
 
   /** List sessions the user hosts or takes part in. */
@@ -363,6 +365,7 @@ export const practice = {
     format?: "open" | "for_against" | "case";
     student_side?: "for" | "against";
     case_brief?: string;
+    assessed?: boolean;
   }) => request<GDSession>("/api/v1/practice", { method: "POST", body, auth: true }),
 };
 

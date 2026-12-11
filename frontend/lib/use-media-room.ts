@@ -48,6 +48,10 @@ export interface MediaState {
   activeSpeakers: string[];
   uploadedChunks: number;
   uploadError: string | null;
+  /** From the panel worker, in rooms with AI seats. */
+  caption: { label: string; text: string } | null;
+  inner: string[] | null;
+  leftSeats: string[];
 }
 
 /** Join the LiveKit room and record the local microphone in windows for transcription. */
@@ -67,6 +71,9 @@ export function useMediaRoom(
     activeSpeakers: [],
     uploadedChunks: 0,
     uploadError: null,
+    caption: null,
+    inner: null,
+    leftSeats: [],
   });
 
   const roomRef = useRef<import("livekit-client").Room | null>(null);
@@ -120,9 +127,11 @@ export function useMediaRoom(
       room
         .on(RoomEvent.ParticipantConnected, syncRemotes)
         .on(RoomEvent.ParticipantDisconnected, (participant) => {
-          const element = attachedRef.current.get(participant.identity);
-          element?.remove();
-          attachedRef.current.delete(participant.identity);
+          for (const [key, element] of attachedRef.current) {
+            if (!key.startsWith(`${participant.identity}:`)) continue;
+            element.remove();
+            attachedRef.current.delete(key);
+          }
           syncRemotes();
         })
         .on(RoomEvent.TrackMuted, syncRemotes)
@@ -139,17 +148,18 @@ export function useMediaRoom(
           if (track.kind === Track.Kind.Audio || track.kind === Track.Kind.Video) {
             const element = track.attach();
             element.setAttribute("data-identity", participant.identity);
+            if (participant.isAgent) element.setAttribute("data-agent", "true");
             if (track.kind === Track.Kind.Video) {
               element.classList.add("remote-video");
             }
-            attachedRef.current.set(`${participant.identity}:${track.kind}`, element);
+            attachedRef.current.set(`${participant.identity}:${track.sid}`, element);
             document.getElementById("remote-media")?.appendChild(element);
           }
           syncRemotes();
         })
         .on(RoomEvent.TrackUnsubscribed, (track, _publication, participant) => {
           track.detach().forEach((element) => element.remove());
-          attachedRef.current.delete(`${participant.identity}:${track.kind}`);
+          attachedRef.current.delete(`${participant.identity}:${track.sid}`);
           syncRemotes();
         })
         .on(RoomEvent.LocalTrackPublished, (publication) => {
@@ -158,6 +168,18 @@ export function useMediaRoom(
           if (publication.track?.kind === Track.Kind.Video && localVideoRef.current) {
             publication.track.attach(localVideoRef.current);
           }
+        })
+        .on(RoomEvent.DataReceived, (payload, participant) => {
+          // Only the panel worker sends room messages; ignore anything a person sends.
+          if (cancelled || !participant?.isAgent) return;
+          const message = JSON.parse(new TextDecoder().decode(payload));
+          setState((prev) => {
+            if (message.type === "CAPTION") return { ...prev, caption: message };
+            if (message.type === "FISHBOWL") return { ...prev, inner: message.inner };
+            if (message.type === "SEAT_LEFT")
+              return { ...prev, leftSeats: [...prev.leftSeats, message.label] };
+            return prev;
+          });
         })
         .on(RoomEvent.Disconnected, () => {
           if (!cancelled) setState((prev) => ({ ...prev, connected: false }));

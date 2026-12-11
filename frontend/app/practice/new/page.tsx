@@ -68,6 +68,7 @@ export default function NewPracticePage() {
   const [caseBrief, setCaseBrief] = useState("");
   const [minutes, setMinutes] = useState(5);
   const [difficulty, setDifficulty] = useState("intermediate");
+  const [assessed, setAssessed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -109,6 +110,7 @@ export default function NewPracticePage() {
         preparation_seconds: PREP_SECONDS,
         personas: chosen.map((preset) => ({ preset })),
         format,
+        assessed,
         ...(format === "for_against" ? { student_side: side } : {}),
         ...(format === "case" ? { case_brief: caseBrief } : {}),
       });
@@ -320,6 +322,10 @@ export default function NewPracticePage() {
               Cutting a peer off counts as an interruption and costs points, as in a real group discussion.
             </span>
           </p>
+          <label className="gdset-deep-note">
+            <input type="checkbox" checked={assessed} onChange={(e) => setAssessed(e.target.checked)} />
+            <span>Assessed, like a placement drive: no hints and no retries.</span>
+          </label>
           <div className="gdset-deep-go">
             <button type="submit" className="gdset-start" disabled={!ready}>
               {busy ? "Setting up…" : "Enter the room"}
