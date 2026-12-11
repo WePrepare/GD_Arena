@@ -301,7 +301,7 @@ async def session_socket(
         await hub.disconnect(connection)
         # Only mark DISCONNECTED if this was the participant's last socket —
         # a second tab closing must not report them as gone.
-        if not is_observer and not hub.is_connected(str(session_id), str(user_id)):
+        if not is_observer and not await hub.present_anywhere(str(session_id), str(user_id)):
             await _record_disconnect(factory, session_id, user_id, label)
 
 

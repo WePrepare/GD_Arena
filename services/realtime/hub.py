@@ -59,12 +59,16 @@ class Hub:
 
     _rooms: dict[str, set[Connection]] = field(default_factory=lambda: defaultdict(set))
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # guards room changes
+    # Set at start-up when several copies serve rooms (realtime/fanout.py).
+    fanout: Any = None
 
     async def connect(self, connection: Connection) -> None:
         """Add a connection to its session's room."""
         # The lock stops two sockets joining at once from corrupting the room set.
         async with self._lock:
             self._rooms[connection.session_id].add(connection)
+        if self.fanout is not None:
+            await self.fanout.presence(connection.session_id, connection.user_id, 1)
 
     async def disconnect(self, connection: Connection) -> None:
         """Remove a connection, and drop the room once it is empty."""
@@ -74,10 +78,13 @@ class Hub:
             room = self._rooms.get(connection.session_id)
             if room is None:
                 return
+            present = connection in room
             room.discard(connection)
             # Drop empty rooms so the registry does not grow forever.
             if not room:
                 self._rooms.pop(connection.session_id, None)
+        if self.fanout is not None and present:
+            await self.fanout.presence(connection.session_id, connection.user_id, -1)
 
     def members(self, session_id: str) -> list[Connection]:
         """Snapshot of the connections currently in a session's room."""
@@ -115,23 +122,32 @@ class Hub:
     async def broadcast(
         self, session_id: str, message: dict[str, Any], *, exclude_user: str | None = None
     ) -> int:
-        """Send a message to everyone in the room (optionally skipping one user).
+        """Send to everyone in the room, on this copy and (with fan-out) on the others.
 
-        Returns how many connections received it.
+        Returns how many sockets on this copy received it.
         """
-        # Everyone in the room except an optionally excluded user.
+        delivered = await self.deliver_local(session_id, message, exclude_user=exclude_user)
+        if self.fanout is not None:
+            await self.fanout.publish(session_id, message, exclude_user)
+        return delivered
+
+    async def present_anywhere(self, session_id: str, user_id: str) -> bool:
+        """Is this user connected to the room on any copy?"""
+        if self.is_connected(session_id, user_id):
+            return True
+        return self.fanout is not None and await self.fanout.present(session_id, user_id)
+
+    async def deliver_local(
+        self, session_id: str, message: dict[str, Any], *, exclude_user: str | None = None
+    ) -> int:
         targets = [
             c for c in self.members(session_id) if exclude_user is None or c.user_id != exclude_user
         ]
-        # Nothing to send: avoid calling gather with no tasks.
         if not targets:
             return 0
-        # Send to all connections concurrently; return_exceptions stops one failure cancelling the
-        # rest.
         results = await asyncio.gather(
             *(self.send(c, message) for c in targets), return_exceptions=True
         )
-        # Count successful deliveries only (send returns True on success).
         return sum(1 for r in results if r is True)
 
 

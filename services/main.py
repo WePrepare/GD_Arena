@@ -57,6 +57,8 @@ from services.notifications.router import router as notifications_router
 from services.observability.router import router as observability_router
 from services.observer.service import run_observer_loop
 from services.practice.router import router as practice_router
+from services.realtime.fanout import RedisFanout
+from services.realtime.hub import hub
 from services.realtime.timer import run_ticker
 from services.realtime.ws import router as realtime_router
 from services.session.router import router as session_router
@@ -80,11 +82,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # scheduler and no separate worker service (claude.md "Deployment - LOCAL
     # ONLY"). None of them is on the request path, and each contains its own
     # failures, so a stalled loop degrades one capability rather than the app.
-    background = [
-        asyncio.create_task(run_ticker(), name="session-timer"),
-        asyncio.create_task(run_observer_loop(), name="observer-loop"),
-        asyncio.create_task(run_worker(), name="evaluation-worker"),
-    ]
+    # Deployed, the loops run in their own services (`python -m services.workers`)
+    # and several API copies share rooms through Redis.
+    background: list[asyncio.Task] = []
+    if settings.run_background_loops:
+        background += [
+            asyncio.create_task(run_ticker(), name="session-timer"),
+            asyncio.create_task(run_observer_loop(), name="observer-loop"),
+            asyncio.create_task(run_worker(), name="evaluation-worker"),
+        ]
+    if settings.hub_fanout:
+        hub.fanout = RedisFanout()
+        background.append(asyncio.create_task(hub.fanout.run(hub), name="room-fanout"))
     try:
         # The app serves requests while we are suspended here.
         yield

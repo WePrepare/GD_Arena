@@ -186,7 +186,55 @@ class Settings(BaseSettings):
     agent_version: str = "1.0"
 
     # Extra browser origins allowed by CORS; empty means just FRONTEND_ORIGIN.
+    # --- Process roles (one image, several services) -----------------------
+    # True runs the timer, observer and evaluation worker inside the API (laptop).
+    # Deployed, the API runs none and `python -m services.workers <role>` does.
+    run_background_loops: bool = True
+    # Fan WebSocket frames out through Redis pub/sub so several copies share a room.
+    hub_fanout: bool = False
+
+    # --- AWS ---------------------------------------------------------------
+    aws_region: str = "ap-south-1"
+    s3_bucket: str = ""
+    sqs_queue_url: str = ""
+    sqs_dead_letter_url: str = ""
+    # redis | sqs
+    queue_backend: str = "redis"
+    polly_engine: str = "neural"
+
+    # --- A second model vendor, used when the first one fails ---------------
+    fallback_llm_model: str = ""
+    fallback_llm_base_url: str = ""
+    fallback_llm_api_key: str = ""
+
+    # --- Evaluation v2 -------------------------------------------------------
+    evaluation_verifier: bool = True  # drop claims whose quotes do not hold up
+    evaluation_graph_model: bool = True  # model-typed contribution graph
+    second_judge_model: str = ""  # a second judge; empty = one judge
+    judge_disagreement_points: float = 1.5  # out of 10
+    stt_accurate_model: str = ""  # second transcription pass; empty = skip
+    min_quotes_per_score: int = 2
+
+    # --- Privacy, access and limits -------------------------------------------
+    consent_required: bool = False
+    consent_version: str = "2026-12"
+    open_role_registration: bool | None = None  # None = only when APP_ENV=local
+    audio_retention_days: int = 90
+    daily_session_cap: int = 0  # per student; 0 = no cap
+    rate_limit_per_minute: int = 0  # per client; 0 = off
+
+    # --- Panel worker ----------------------------------------------------------
+    panel_agent_name: str = "gd-panel"
+    reconnect_hold_seconds: float = 60.0
+
     cors_origins: list[str] = Field(default_factory=list)
+
+    @property
+    def role_self_assignment(self) -> bool:
+        """Whether sign-up may choose a role other than candidate (laptops only)."""
+        if self.open_role_registration is not None:
+            return self.open_role_registration
+        return self.app_env == "local"
 
     @property
     def sqlalchemy_url(self) -> str:

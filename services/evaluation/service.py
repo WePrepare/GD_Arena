@@ -70,7 +70,8 @@ from services.common.contracts import (
 )
 from services.common.errors import ConflictError, NotFoundError  # 409 / 404
 from services.common.events import Event, publish  # announce evaluation.* events
-from services.common.storage import get_object_store  # delete raw audio after evaluation
+from services.common.storage import get_object_store
+from services.common.timeutil import utcnow  # delete raw audio after evaluation
 from services.evaluation import queue  # enqueue jobs for the worker
 from services.evaluation import repository as repo  # job/score/report data access
 from services.evaluation.agents.definitions import select_agents  # agents for the GD type
@@ -350,6 +351,7 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
 
     # Start (or restart) the attempt: count it, clear the last error, enter PREPARING.
     job.attempts += 1
+    job.claimed_at = utcnow()
     job.error = None
     # A previously failed job must pass through QUEUED to stay within the transition table.
     if EvaluationState(job.state) is EvaluationState.FAILED:
@@ -553,6 +555,7 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     # Mark the job and the session COMPLETED and bump each user's completed count.
     await _set_job_state(session, job, EvaluationState.COMPLETED)
     job.completed_at = gd.ended_at
+    job.claimed_at = None
     if SessionState(gd.state) is SessionState.EVALUATING:
         gd.state = str(transition_session(SessionState.EVALUATING, SessionState.COMPLETED))
     await session.flush()
@@ -667,6 +670,7 @@ async def fail_job(
     """
     job.error = error[:2000]
     job.retry_after = retry_after
+    job.claimed_at = None
     job.state = str(transition_evaluation(EvaluationState(job.state), EvaluationState.FAILED))
     await session.flush()
     logger.error(

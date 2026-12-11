@@ -26,7 +26,7 @@ from datetime import timedelta  # reset-token lifetime
 from sqlalchemy.ext.asyncio import AsyncSession  # database session
 
 from services.auth import repository as repo  # data access
-from services.auth.models import Profile, User  # tables
+from services.auth.models import Profile, Role, User
 from services.auth.schemas import (  # request/response shapes
     LoginRequest,
     ProfileUpdate,
@@ -34,7 +34,12 @@ from services.auth.schemas import (  # request/response shapes
     TokenPair,
 )
 from services.common.config import settings  # password-reset TTL
-from services.common.errors import AuthenticationError, ConflictError, NotFoundError  # 401/409/404
+from services.common.errors import (
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+)
 from services.common.security import (  # hashing and token helpers
     create_access_token,
     create_refresh_token,
@@ -52,6 +57,9 @@ logger = logging.getLogger(__name__)
 async def register(session: AsyncSession, payload: RegisterRequest) -> User:
     """Create a user with an empty profile; fail if the email is already taken."""
     # Normalise the email so uniqueness checks are case-insensitive.
+    # Sign-up cannot hand itself a staff role on a deployed copy (FR-1).
+    if payload.role is not Role.CANDIDATE and not settings.role_self_assignment:
+        raise PermissionDeniedError("staff roles are given by an administrator")
     email = payload.email.lower()
     # Reject duplicates up front for a clean 409 instead of a database constraint error.
     if await repo.get_user_by_email(session, email) is not None:

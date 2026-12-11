@@ -22,9 +22,12 @@ Depends on:  evaluation/models.py (the four tables).
 
 import uuid  # id types
 
-from sqlalchemy import select  # build queries
+from datetime import timedelta
+
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession  # database session
 
+from services.common.timeutil import utcnow
 from services.evaluation.models import AgentOutput, CandidateScore, EvaluationJob, Report  # tables
 
 
@@ -55,6 +58,23 @@ async def latest_job(session: AsyncSession, session_id: uuid.UUID) -> Evaluation
         .limit(1)
     )
     return result.scalar_one_or_none()
+
+
+async def claim_job(session: AsyncSession, job_id: uuid.UUID, lease_seconds: float) -> bool:
+    """Atomically take a job; False when another worker holds a live claim on it."""
+    now = utcnow()
+    result = await session.execute(
+        update(EvaluationJob)
+        .where(
+            EvaluationJob.id == job_id,
+            or_(
+                EvaluationJob.claimed_at.is_(None),
+                EvaluationJob.claimed_at < now - timedelta(seconds=lease_seconds),
+            ),
+        )
+        .values(claimed_at=now)
+    )
+    return result.rowcount == 1
 
 
 async def next_version(session: AsyncSession, session_id: uuid.UUID) -> int:

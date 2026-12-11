@@ -90,6 +90,8 @@ class EvaluationJob(Base):
     # by itself from this time (the worker's sweep); None for any other failure.
     retry_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # Set while a worker is on this job, so no second copy takes it.
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     queued_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

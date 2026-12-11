@@ -164,12 +164,20 @@ class MinioStore:
 _store: ObjectStore | None = None
 
 
+def _build_store() -> ObjectStore:
+    if settings.object_store == "s3":
+        from services.common.s3 import S3Store
+
+        return S3Store()
+    return MinioStore() if settings.object_store == "minio" else FilesystemStore()
+
+
 def get_object_store() -> ObjectStore:
     """Return the configured store (MinIO or filesystem), creating it on first call."""
     global _store
     # Choose once from settings and remember, so every caller shares one store.
     if _store is None:
-        _store = MinioStore() if settings.object_store == "minio" else FilesystemStore()
+        _store = _build_store()
         logger.info("object store selected", extra={"store": _store.name})
     return _store
 

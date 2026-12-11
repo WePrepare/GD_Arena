@@ -45,6 +45,7 @@ from datetime import timedelta
 from sqlalchemy import select  # find queued/stuck jobs in the database
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker  # DB session types
 
+from services.common.config import settings
 from services.common.db import SessionFactory
 from services.common.timeutil import as_utc, utcnow
 from services.evaluation import queue, service
@@ -64,6 +65,8 @@ STALE_JOB_SECONDS = 120.0
 # off by a restart) tries this many times in all, then stays FAILED with its
 # message: a cap that never frees is a configuration fault, not bad luck.
 MAX_AUTOMATIC_ATTEMPTS = 20
+# How long a claim on a job holds before another worker may take it over.
+CLAIM_LEASE_SECONDS = 30 * 60.0
 # A job in one of these states when the worker starts was cut off by a restart:
 # one process runs the one worker, so nothing else can be writing it.
 IN_PROGRESS = (
@@ -154,6 +157,10 @@ async def _run_queued(session: AsyncSession, queued: queue.QueuedJob) -> bool:
 
 async def _run_job(session: AsyncSession, job: EvaluationJob) -> bool:
     """Run one job, recording a failure on a fresh session. True on success."""
+    if not await repo.claim_job(session, job.id, CLAIM_LEASE_SECONDS):
+        return True  # another copy has it; its message is not ours to retry
+    await session.commit()
+    await session.refresh(job)
     # Read before any rollback: a rollback expires the row, and touching an expired
     # attribute afterwards triggers a lazy load that async SQLAlchemy cannot do.
     job_id = job.id
@@ -249,7 +256,9 @@ async def drain_from_database(factory: async_sessionmaker[AsyncSession]) -> int:
     return completed
 
 
-async def recover_interrupted(factory: async_sessionmaker[AsyncSession]) -> int:
+async def recover_interrupted(
+    factory: async_sessionmaker[AsyncSession], *, lease_seconds: float = 0.0
+) -> int:
     """Jobs a restart cut off mid-report run again rather than stay RUNNING forever.
 
     Found on Day 5 (19 Oct): the server restarted during an evaluation and the
@@ -260,7 +269,12 @@ async def recover_interrupted(factory: async_sessionmaker[AsyncSession]) -> int:
         result = await session.execute(
             select(EvaluationJob).where(EvaluationJob.state.in_([str(s) for s in IN_PROGRESS]))
         )
-        jobs = list(result.scalars())
+        # A job claimed recently is being written by another copy right now.
+        cutoff = utcnow() - timedelta(seconds=lease_seconds)
+        jobs = [
+            j for j in result.scalars()
+            if not lease_seconds or j.claimed_at is None or as_utc(j.claimed_at) <= cutoff
+        ]
         for job in jobs:
             await service.fail_job(
                 session,
@@ -283,7 +297,10 @@ async def run_worker(
     factory = factory or SessionFactory
     logger.info("evaluation worker started", extra={"consumer": CONSUMER_NAME})
     try:
-        await recover_interrupted(factory)
+        # One process: anything in progress was cut off by this restart. Several
+        # workers: only jobs whose claim has run out.
+        lease = 0.0 if settings.run_background_loops else CLAIM_LEASE_SECONDS
+        await recover_interrupted(factory, lease_seconds=lease)
     except Exception as exc:
         logger.warning("could not recover interrupted jobs", extra={"error": str(exc)})
     while True:
@@ -293,6 +310,8 @@ async def run_worker(
                 await sweep(session)
                 await session.commit()
             await drain(factory)
+            if not settings.run_background_loops:
+                await recover_interrupted(factory, lease_seconds=CLAIM_LEASE_SECONDS)
         except asyncio.CancelledError:
             # Normal shutdown: let cancellation propagate so the app can stop cleanly.
             logger.info("evaluation worker stopped")

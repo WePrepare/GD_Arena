@@ -46,9 +46,11 @@ from typing import Any  # raw stream fields
 
 from redis.asyncio import Redis  # client type for the optional redis= argument
 
+from services.common.config import settings
 from services.common.contracts import EvaluationJob  # the job contract
 from services.common.events import Event, publish  # announce evaluation.requested
-from services.common.redis_client import get_redis  # shared client
+from services.common.redis_client import get_redis
+from services.evaluation import sqs_queue  # shared client
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,10 @@ class QueuedJob:
         return self.job.idempotency_key
 
 
+def _sqs() -> bool:
+    return settings.queue_backend == "sqs"
+
+
 async def ensure_group(redis: Redis | None = None) -> None:
     """Create the worker consumer group on the queue stream if it does not exist."""
     client = redis or get_redis()
@@ -98,6 +104,15 @@ async def enqueue(job: EvaluationJob, *, redis: Redis | None = None) -> str | No
     Postgres, so a worker sweep can pick it up even if this message was lost —
     and a queue outage must not fail the session-end path.
     """
+    if _sqs():
+        try:
+            return await sqs_queue.send(job)
+        except Exception as exc:
+            logger.warning(
+                "evaluation enqueue failed",
+                extra={"session_id": job.session_id, "error": str(exc)},
+            )
+            return None
     client = redis or get_redis()
     # The job is serialised to JSON; "attempts" counts retries for the dead-letter rule.
     payload = {"job": job.model_dump_json(), "attempts": "0"}
@@ -139,6 +154,8 @@ async def read(
     consumer: str, *, count: int = 1, block_ms: int = 5000, redis: Redis | None = None
 ) -> list[QueuedJob]:
     """Claim jobs for this worker. Backpressure is `count`."""
+    if _sqs():
+        return [QueuedJob(*item) for item in await sqs_queue.receive(count, block_ms)]
     client = redis or get_redis()
     await ensure_group(client)
     # ">" asks for messages never delivered to any consumer; blocks up to block_ms.
@@ -165,6 +182,8 @@ async def claim_stalled(
     consumer: str, *, count: int = 10, redis: Redis | None = None
 ) -> list[QueuedJob]:
     """Take over messages abandoned by a worker that died mid-job."""
+    if _sqs():
+        return []  # the visibility timeout redelivers them
     client = redis or get_redis()
     await ensure_group(client)
     try:
@@ -190,6 +209,9 @@ async def claim_stalled(
 
 async def ack(message_id: str, *, redis: Redis | None = None) -> None:
     """Acknowledge a processed job so the group does not redeliver it."""
+    if _sqs():
+        await sqs_queue.delete(message_id)
+        return
     client = redis or get_redis()
     await client.xack(QUEUE_STREAM, CONSUMER_GROUP, message_id)
 
@@ -199,6 +221,12 @@ async def retry(queued: QueuedJob, error: str, *, redis: Redis | None = None) ->
 
     Returns True if it was requeued, False if it was dead-lettered.
     """
+    if _sqs():
+        if queued.attempts + 1 >= MAX_ATTEMPTS:
+            await sqs_queue.dead_letter(queued.message_id, queued.job, error)
+            return False
+        await sqs_queue.release(queued.message_id)
+        return True
     client = redis or get_redis()
     attempts = queued.attempts + 1
     # Ack the failed delivery first; a fresh message (below) carries the retry.
@@ -233,6 +261,8 @@ async def retry(queued: QueuedJob, error: str, *, redis: Redis | None = None) ->
 
 async def depth(*, redis: Redis | None = None) -> dict[str, int]:
     """Queue depth and dead-letter size — design §41 observability."""
+    if _sqs():
+        return await sqs_queue.depth()
     client = redis or get_redis()
     try:
         # "pending" = delivered to a worker but not yet acknowledged.
@@ -249,6 +279,8 @@ async def depth(*, redis: Redis | None = None) -> dict[str, int]:
 
 async def dead_letters(limit: int = 50, *, redis: Redis | None = None) -> list[dict]:
     """Inspect dead-lettered jobs so a poisoned one can be diagnosed."""
+    if _sqs():
+        return []  # inspect the dead-letter queue in the AWS console
     client = redis or get_redis()
     try:
         entries = await client.xrange(DEAD_LETTER_STREAM, count=limit)

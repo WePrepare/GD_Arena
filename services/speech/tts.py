@@ -30,6 +30,7 @@ Used by: services/practice/engine.py, services/practice/router.py, services/simu
 Depends on: services/common/config.py
 """
 
+import asyncio
 import logging  # provider selection logs
 from collections.abc import AsyncIterator  # TTS streams audio bytes as they arrive
 from dataclasses import dataclass  # EdgeVoice container
@@ -219,6 +220,66 @@ class EdgeTTS:
 
 
 # Process-wide provider, created on first use by get_tts_provider().
+# Amazon Polly voices standing in for the persona presets, so each stays distinct.
+_POLLY_BY_PRESET_VOICE: dict[str, str] = {
+    "cjVigY5qzO86Huf0OWal": "Arthur",
+    "XrExE9yKIg1WjnnlVkGX": "Kajal",
+    "EXAVITQu4vr4xnSDxMaL": "Amy",
+    "IKne3meq5aSn9XLyUdCD": "Matthew",
+    "pFZP5JQG7iQjIQuC4Bku": "Ruth",
+    "JBFqnCBsd6RMkjVDRZzb": "Brian",
+}
+_POLLY_DEFAULT_VOICE = "Kajal"
+PCM_RATE = 16_000
+
+
+def polly_voice_for(voice_id: str) -> str:
+    if voice_id in _POLLY_BY_PRESET_VOICE:
+        return _POLLY_BY_PRESET_VOICE[voice_id]
+    # A Polly voice name given directly through PERSONA_VOICES.
+    return voice_id if voice_id.isalpha() and voice_id.istitle() else _POLLY_DEFAULT_VOICE
+
+
+class PollyTTS:
+    """Amazon Polly: MP3 for the browser, 16 kHz PCM for the panel worker."""
+
+    name = "polly"
+    produces_audio = True
+    mp3_bytes_per_second = 6_000
+
+    def __init__(self, client=None, engine: str | None = None) -> None:
+        if client is None:
+            import boto3
+
+            client = boto3.client("polly", region_name=settings.aws_region)
+        self._client = client
+        self._engine = engine or settings.polly_engine
+
+    def stream(self, text: str, voice_id: str) -> AsyncIterator[bytes]:
+        return self._synthesise(text, voice_id, "mp3", "24000")
+
+    def pcm(self, text: str, voice_id: str) -> AsyncIterator[bytes]:
+        return self._synthesise(text, voice_id, "pcm", str(PCM_RATE))
+
+    async def _synthesise(
+        self, text: str, voice_id: str, fmt: str, rate: str
+    ) -> AsyncIterator[bytes]:
+        try:
+            response = await asyncio.to_thread(
+                self._client.synthesize_speech,
+                Text=text,
+                VoiceId=polly_voice_for(voice_id),
+                Engine=self._engine,
+                OutputFormat=fmt,
+                SampleRate=rate,
+            )
+            body = response["AudioStream"]
+            while chunk := await asyncio.to_thread(body.read, 4096):
+                yield chunk
+        except Exception as exc:
+            raise TTSError(f"Polly TTS failed: {exc}") from exc
+
+
 _provider: TTSProvider | None = None
 
 
@@ -230,8 +291,15 @@ def get_tts_provider() -> TTSProvider:
         return _provider
     # auto prefers ElevenLabs when a key exists, otherwise the stub.
     choice = (settings.tts_provider or "auto").lower()
+    # edge-tts calls a browser read-aloud service with no service agreement: it
+    # is for laptops only, never for a deployed copy.
+    if choice == "edge" and settings.app_env != "local":
+        logger.warning("edge-tts is for local use only; using Polly")
+        choice = "polly"
+    if choice == "polly":
+        _provider = PollyTTS()
     # Edge: free neural voices, no key.
-    if choice == "edge":
+    elif choice == "edge":
         _provider = EdgeTTS()
     # ElevenLabs by request, or because auto found a key.
     elif choice == "elevenlabs" or (choice == "auto" and settings.elevenlabs_api_key):

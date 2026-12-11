@@ -68,6 +68,7 @@ def get_llm_provider() -> LLMProvider:
         else:
             # Anything else (including "stub") means the offline deterministic model.
             _provider = StubLLM()
+        _provider = _with_fallback(_provider)
         # Every call through the provider is recorded (observability/).
         if settings.trace_enabled:
             from services.observability.tracing import TracingProvider
@@ -80,6 +81,22 @@ def get_llm_provider() -> LLMProvider:
         )
     return _provider
 
+
+
+def _with_fallback(primary: LLMProvider) -> LLMProvider:
+    """Put the second vendor behind a real one, when one is configured."""
+    model = settings.fallback_llm_model.strip()
+    if not model or primary.name not in {"openai", "anthropic"}:
+        return primary
+    from services.llm.fallback import FallbackProvider
+    from services.llm.openai_provider import OpenAIProvider
+
+    secondary = OpenAIProvider(
+        model=model,
+        api_key=settings.fallback_llm_api_key.strip() or None,
+        base_url=settings.fallback_llm_base_url.strip() or None,
+    )
+    return FallbackProvider(primary, secondary)
 
 
 def allowance_back_in() -> float | None:
