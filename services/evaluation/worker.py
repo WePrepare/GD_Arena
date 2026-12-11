@@ -52,6 +52,7 @@ from services.evaluation import queue, service
 from services.evaluation import repository as repo
 from services.evaluation.models import EvaluationJob
 from services.llm import QuotaExhausted
+from services.privacy import service as privacy
 from services.session import repository as session_repo
 from services.session.state import EvaluationState, SessionState, transition_evaluation
 
@@ -86,6 +87,8 @@ async def sweep(session: AsyncSession) -> int:
 
     # Any session that has ENDED but has no evaluation yet gets a job.
     for gd in await session_repo.list_sessions_in_state(session, SessionState.ENDED):
+        if await privacy.is_synthetic(session, gd.host_id):
+            continue
         await service.request_evaluation(session, gd)
         created += 1
 

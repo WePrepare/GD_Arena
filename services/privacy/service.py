@@ -67,6 +67,8 @@ async def require_consent(session: AsyncSession, gd: GDSession, user: User) -> N
 async def check_daily_cap(session: AsyncSession, user: User) -> None:
     if not settings.daily_session_cap or user.role != "candidate":
         return
+    if user.email == settings.synthetic_email:
+        return
     midnight = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     count = await session.scalar(
         select(func.count())
@@ -75,6 +77,13 @@ async def check_daily_cap(session: AsyncSession, user: User) -> None:
     )
     if count >= settings.daily_session_cap:
         raise ConflictError("you have reached today's session limit; it resets at midnight UTC")
+
+
+async def is_synthetic(session: AsyncSession, user_id: uuid.UUID) -> bool:
+    if not settings.synthetic_email:
+        return False
+    email = await session.scalar(select(User.email).where(User.id == user_id))
+    return email == settings.synthetic_email
 
 
 async def export(session: AsyncSession, user: User) -> dict:

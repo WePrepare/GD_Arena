@@ -372,6 +372,9 @@ class PanelRoom:
         self.floor.spoke(label, start, end, text)
 
     async def _log(self, kind: eventlog.Kind, *, actor: str = "", data: dict) -> None:
+        if kind is eventlog.Kind.LATENCY:
+            # Also a log line, so a metric filter can chart it without the database.
+            logger.info("panel latency", extra={"session_id": str(self.session_id), **data})
         async with self.factory() as db:
             await eventlog.append(
                 db, self.session_id, kind, at=self.now(), actor=actor, data=data

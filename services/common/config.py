@@ -221,6 +221,8 @@ class Settings(BaseSettings):
     open_role_registration: bool | None = None  # None = only when APP_ENV=local
     audio_retention_days: int = 90
     daily_session_cap: int = 0  # per student; 0 = no cap
+    # The synthetic room account: not capped, and its sessions are not evaluated.
+    synthetic_email: str = ""
     rate_limit_per_minute: int = 0  # per client; 0 = off
 
     # --- Panel worker ----------------------------------------------------------
@@ -234,6 +236,21 @@ class Settings(BaseSettings):
         if self.open_role_registration is not None:
             return self.open_role_registration
         return self.app_env == "local"
+
+    def require_real_secrets(self) -> None:
+        """Refuse to start a deployed service on the laptop's published secrets."""
+        if self.app_env == "local":
+            return
+        unsafe = [
+            name
+            for name, value in (
+                ("JWT_SECRET", self.jwt_secret),
+                ("LIVEKIT_API_SECRET", self.livekit_api_secret),
+            )
+            if value.startswith(("dev-only", "devsecret"))
+        ]
+        if unsafe:
+            raise RuntimeError(f"set real values for {', '.join(unsafe)} (APP_ENV={self.app_env})")
 
     @property
     def sqlalchemy_url(self) -> str:

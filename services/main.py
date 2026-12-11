@@ -78,6 +78,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Start the background loops on startup; stop them and release resources on shutdown."""
     # Startup: switch logging to JSON before anything else logs.
     configure_logging(settings.log_level)
+    settings.require_real_secrets()
     logger.info(
         "backend starting",
         extra={"env": settings.app_env, "url": f"http://{settings.api_host}:{settings.api_port}"},

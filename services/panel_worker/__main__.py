@@ -68,6 +68,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
 
 if __name__ == "__main__":
+    settings.require_real_secrets()
     cli.run_app(
         WorkerOptions(
             entrypoint_fnc=entrypoint,

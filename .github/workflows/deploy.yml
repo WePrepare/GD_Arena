@@ -1,0 +1,111 @@
+name: deploy
+
+# Manual only. Each GitHub environment (dev, staging, prod) holds:
+#   variables AWS_DEPLOY_ROLE_ARN, TF_STATE_BUCKET, DOMAIN, ALARM_EMAIL
+#   secrets   PLATFORM_CORE_TOKEN (if that repository is private), LLM_API_KEY (golden sessions)
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [dev, staging, prod]
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+
+  deploy:
+    needs: ci
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV: ${{ inputs.environment }}
+      NAME: gd-${{ inputs.environment }}
+      AWS_REGION: ap-south-1
+      TF_VAR_domain: ${{ vars.DOMAIN }}
+      TF_VAR_image_tag: ${{ github.sha }}
+      TF_VAR_alarm_email: ${{ vars.ALARM_EMAIL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Golden sessions (prompts and models have not regressed)
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_PROVIDER: openai
+          PLATFORM_CORE_TOKEN: ${{ secrets.PLATFORM_CORE_TOKEN }}
+        if: inputs.environment != 'dev'
+        run: |
+          if [ -z "$LLM_API_KEY" ]; then echo "::warning::no LLM_API_KEY, golden sessions skipped"; exit 0; fi
+          if [ -n "$PLATFORM_CORE_TOKEN" ]; then
+            git config --global url."https://x-access-token:${PLATFORM_CORE_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+          pip install -q -r services/requirements.txt -r services/requirements-llm.txt
+          python -m services.evaluation.golden_run
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push images
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          GITHUB_TOKEN_FOR_BUILD: ${{ secrets.PLATFORM_CORE_TOKEN }}
+        run: |
+          for image in api panel web; do
+            # Tags are immutable: a re-run of the same commit reuses its images.
+            if aws ecr describe-images --repository-name "$NAME/$image" --image-ids imageTag="$GITHUB_SHA" >/dev/null 2>&1; then
+              continue
+            fi
+            docker buildx build --push \
+              --file "infra/docker/$image.Dockerfile" \
+              --build-arg "NEXT_PUBLIC_API_URL=https://api.$TF_VAR_domain" \
+              --secret id=github_token,env=GITHUB_TOKEN_FOR_BUILD \
+              --tag "$REGISTRY/$NAME/$image:$GITHUB_SHA" .
+          done
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - name: Terraform init
+        run: |
+          terraform -chdir=infra/terraform init -input=false \
+            -backend-config="env/$ENV.backend.hcl" \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      # Migrations run to completion before any new code starts serving.
+      - name: Prepare the migration task
+        run: |
+          terraform -chdir=infra/terraform apply -input=false -auto-approve \
+            -var-file="env/$ENV.tfvars" \
+            -target=module.network -target=module.data \
+            -target=module.services.aws_ecs_cluster.this \
+            -target='module.services.aws_ecs_task_definition.task["migrate"]'
+      - name: Run migrations
+        run: |
+          subnets=$(aws ec2 describe-subnets --filters "Name=tag:Name,Values=$NAME-private-*" --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+          group=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=$NAME-app" --query 'SecurityGroups[0].GroupId' --output text)
+          task=$(aws ecs run-task --cluster "$NAME" --task-definition "$NAME-migrate" --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[$subnets],securityGroups=[$group]}" \
+            --query 'tasks[0].taskArn' --output text)
+          aws ecs wait tasks-stopped --cluster "$NAME" --tasks "$task"
+          code=$(aws ecs describe-tasks --cluster "$NAME" --tasks "$task" --query 'tasks[0].containers[0].exitCode' --output text)
+          [ "$code" = "0" ] || { echo "::error::migration failed (exit $code); see /gd/$NAME/migrate"; exit 1; }
+
+      - name: Release
+        run: terraform -chdir=infra/terraform apply -input=false -auto-approve -var-file="env/$ENV.tfvars"
+      - name: Wait for a healthy release
+        run: aws ecs wait services-stable --cluster "$NAME" --services api realtime web ticker observer evaluation panel

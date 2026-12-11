@@ -1,0 +1,116 @@
+# The whole product on one machine, split into the same services as on AWS.
+#   docker compose -f infra/docker-compose.app.yml up --build
+# For rooms with AI seats, set LIVEKIT_NODE_IP to this machine's LAN address so
+# that both your browser and the panel container can reach media.
+name: gd-app
+
+x-env: &env
+  APP_ENV: local
+  DATABASE_URL: postgresql+asyncpg://gd:gd_dev_password@postgres:5432/gd
+  REDIS_URL: redis://redis:6379/0
+  HUB_FANOUT: "true"
+  RUN_BACKGROUND_LOOPS: "false"
+  OBJECT_STORE: filesystem
+  FRONTEND_ORIGIN: http://localhost:5214
+  LIVEKIT_URL: ws://localhost:7880
+  LIVEKIT_API_KEY: devkey
+  LIVEKIT_API_SECRET: devsecret_local_only_change_never_shipped
+  LLM_PROVIDER: ${LLM_PROVIDER:-stub}
+  LLM_MODEL: ${LLM_MODEL:-claude-sonnet-4-5}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+  STT_PROVIDER: ${STT_PROVIDER:-stub}
+  TTS_PROVIDER: ${TTS_PROVIDER:-edge}
+
+x-backend: &backend
+  image: gd-api
+  environment: *env
+  volumes:
+    - media:/app/services/media
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_USER: gd
+      POSTGRES_PASSWORD: gd_dev_password
+      POSTGRES_DB: gd
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gd -d gd"]
+      interval: 5s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+
+  livekit:
+    image: livekit/livekit-server:v1.8.0
+    command: ["--config", "/etc/livekit.yaml", "--node-ip", "${LIVEKIT_NODE_IP:-127.0.0.1}"]
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "7882:7882/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+
+  migrate:
+    image: gd-api
+    build:
+      context: ..
+      dockerfile: infra/docker/api.Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment: *env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *backend
+    ports:
+      - "127.0.0.1:8114:8000"
+
+  ticker:
+    <<: *backend
+    command: ["python", "-m", "services.workers", "ticker"]
+
+  observer:
+    <<: *backend
+    command: ["python", "-m", "services.workers", "observer"]
+
+  evaluation:
+    <<: *backend
+    command: ["python", "-m", "services.workers", "evaluation"]
+
+  panel:
+    build:
+      context: ..
+      dockerfile: infra/docker/panel.Dockerfile
+    environment:
+      <<: *env
+      LIVEKIT_URL: ws://livekit:7880
+    volumes:
+      - media:/app/services/media
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ..
+      dockerfile: infra/docker/web.Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8114
+    ports:
+      - "127.0.0.1:5214:3000"
+
+volumes:
+  postgres:
+  media:

@@ -238,3 +238,36 @@ async def test_a_deployed_sign_up_cannot_pick_a_staff_role(client: AsyncClient, 
     refused = await client.post("/api/v1/auth/register", json={**body, "role": "admin"})
     assert refused.status_code == 403
     assert (await client.post("/api/v1/auth/register", json=body)).status_code == 201
+
+
+async def test_the_synthetic_room_runs_against_the_api(client, session_factory, monkeypatch):
+    from services import synthetic
+    from services.common.config import settings
+    from services.evaluation import repository as evaluation_repo
+    from services.evaluation.worker import sweep
+    from services.session import repository as session_repo
+    from services.session.state import SessionState
+
+    account = {"email": "synthetic@example.com", "password": "Synthetic-pass-1", "full_name": "Bot"}
+    assert (await client.post("/api/v1/auth/register", json=account)).status_code == 201
+    monkeypatch.setattr(settings, "synthetic_email", account["email"])
+    monkeypatch.setattr(settings, "daily_session_cap", 1)
+
+    async def heard(url, token):
+        return True
+
+    monkeypatch.setattr(synthetic, "_heard_the_panel", heard)
+    real = synthetic.httpx.AsyncClient
+    transport = client._transport
+    monkeypatch.setattr(
+        synthetic.httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw)
+    )
+    for _ in range(2):  # the daily cap does not apply to it
+        result = await synthetic.check("http://test", account["email"], account["password"])
+        assert result["heard_panel"], result
+
+    async with session_factory() as db:
+        assert await sweep(db) == 0
+        ended = await session_repo.list_sessions_in_state(db, SessionState.ENDED)
+        assert len(ended) == 2
+        assert [await evaluation_repo.latest_job(db, gd.id) for gd in ended] == [None, None]

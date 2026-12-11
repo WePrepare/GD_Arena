@@ -1,0 +1,13 @@
+.git
+**/node_modules
+**/.next
+**/__pycache__
+**/.pytest_cache
+.env
+.env.*
+services/media
+infra/data
+infra/terraform
+voice_samples
+img
+docs

@@ -314,3 +314,8 @@ data it needs is already collected and exposed at `GET /api/v1/me/history`.
 The scaling material in design §42 and the production topology in §56 remain
 the target architecture on paper; none of it is built here. That is a
 deployment constraint, not a design change.
+
+## Deployment
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): containers, Terraform for AWS (ap-south-1),
+GitHub Actions, and what has not been verified yet. Nothing is deployed.

@@ -53,6 +53,7 @@ async def run_role(role: str) -> None:
 
 async def main(role: str) -> None:
     configure_logging(settings.log_level)
+    settings.require_real_secrets()
     if settings.hub_fanout:
         from services.realtime.fanout import RedisFanout
 
