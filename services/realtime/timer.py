@@ -28,7 +28,9 @@ import logging  # tick lifecycle and failure logs
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker  # DB session factory types
 
+from services.common.config import settings
 from services.common.db import SessionFactory  # default session factory
+from services.privacy import booking
 from services.realtime.hub import hub  # broadcast timer updates to rooms
 from services.realtime.protocol import ServerEvent, server_frame  # WebSocket event frames
 from services.session import repository as repo  # find sessions with running clocks
@@ -138,6 +140,10 @@ async def run_ticker(
     while True:
         try:
             await _tick_once(factory)
+            if settings.run_background_loops:
+                async with factory() as db:
+                    await booking.open_due(db)
+                    await db.commit()
         # Cancellation is the normal shutdown path: log it and re-raise.
         except asyncio.CancelledError:
             logger.info("session timer ticker stopped")

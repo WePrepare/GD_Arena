@@ -18,6 +18,7 @@ from services.common.db import SessionFactory, engine
 from services.common.leader import run_as_leader
 from services.common.logging import configure_logging
 from services.common.redis_client import close_redis
+from services.privacy import booking
 from services.realtime.hub import hub
 
 ROLES = ("ticker", "observer", "evaluation", "retention")
@@ -27,7 +28,13 @@ async def run_role(role: str) -> None:
     if role == "ticker":
         from services.realtime.timer import TICK_SECONDS, _tick_once
 
-        await run_as_leader("ticker", lambda: _tick_once(SessionFactory), TICK_SECONDS)
+        async def tick() -> None:
+            await _tick_once(SessionFactory)
+            async with SessionFactory() as db:
+                await booking.open_due(db)
+                await db.commit()
+
+        await run_as_leader("ticker", tick, TICK_SECONDS)
     elif role == "observer":
         from services.observer import service as observer
 

@@ -44,7 +44,7 @@ import logging  # state-change and lifecycle logs
 import secrets  # unpredictable join codes
 import string  # uppercase letters for candidate labels
 import uuid  # session/user id types
-from datetime import datetime  # clock arithmetic for phases
+from datetime import datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession  # database session
 
@@ -61,6 +61,7 @@ from services.eventlog import service as eventlog
 from services.metrics.engine import RESPONSE_WINDOW_SECONDS  # max gap that counts as a reply
 from services.notifications.models import NotificationKind  # notification types
 from services.notifications.service import notify  # create in-app notifications
+from services.privacy import service as privacy
 from services.session import repository as repo  # data access
 from services.session.models import DEFAULT_WEIGHTS, GDSession, Participant, SpeechEvent, Turn
 from services.session.schemas import (  # view/request shapes
@@ -192,6 +193,7 @@ async def create_session(session: AsyncSession, host: User, payload: SessionCrea
     seated = host.role == "candidate" or payload.mode == "solo"
     if seated:
         await assert_not_in_active_session(session, host)
+        await privacy.check_daily_cap(session, host)
     # Copy the validated settings onto the row; fall back to the default rubric if none was given.
     gd = GDSession(
         mode=payload.mode,
@@ -454,6 +456,8 @@ async def set_ready(session: AsyncSession, gd: GDSession, user: User, ready: boo
     if SessionState(gd.state) not in {SessionState.WAITING, SessionState.READY}:
         raise ConflictError("readiness can only change before the session starts")
     participant = await require_participant(session, gd.id, user)
+    if ready:
+        await privacy.require_consent(session, gd, user)
     # READY and JOINED are the two lobby states; un-ready goes back to JOINED.
     await _set_participant_state(
         session,
@@ -577,7 +581,8 @@ async def go_live(session: AsyncSession, gd: GDSession) -> GDSession:
     # STARTING to LIVE.
     await _set_session_state(session, gd, SessionState.LIVE)
     # t=0 for the discussion; transcript and metric timestamps are relative to it.
-    gd.started_at = utcnow()
+    # A retried moment starts partway in, after the transcript it was rebuilt with.
+    gd.started_at = utcnow() - timedelta(seconds=gd.retry_from_seconds or 0)
     await session.flush()
     # Participants who were READY become ACTIVE speakers.
     for participant in await repo.list_active_participants(session, gd.id):

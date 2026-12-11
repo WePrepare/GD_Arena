@@ -43,10 +43,12 @@ from sqlalchemy import text  # raw SELECT 1 for the health check
 from services.ai_platform.bridge import router as platform_router
 from services.ai_platform.deps import router as platform_deps_router
 from services.auth.router import router as auth_router
+from services.coaching.router import router as coaching_router
 from services.common.config import settings
 from services.common.db import engine
 from services.common.errors import DomainError
 from services.common.logging import configure_logging
+from services.common.rate_limit import rate_limit
 from services.common.redis_client import DISABLED as REDIS_DISABLED
 from services.common.redis_client import close_redis, ping_redis
 from services.evaluation.router import router as evaluation_router
@@ -57,6 +59,7 @@ from services.notifications.router import router as notifications_router
 from services.observability.router import router as observability_router
 from services.observer.service import run_observer_loop
 from services.practice.router import router as practice_router
+from services.privacy.router import router as privacy_router
 from services.realtime.fanout import RedisFanout
 from services.realtime.hub import hub
 from services.realtime.timer import run_ticker
@@ -124,6 +127,7 @@ app.add_middleware(
 )
 
 # Prometheus scrapes /metrics (see infra/prometheus/prometheus.yml).
+app.middleware("http")(rate_limit)
 Instrumentator().instrument(app).expose(app, endpoint="/metrics", include_in_schema=False)
 
 
@@ -175,5 +179,7 @@ app.include_router(simulation_router)
 app.include_router(practice_router)
 app.include_router(observability_router)
 app.include_router(topics_router)
+app.include_router(coaching_router)
+app.include_router(privacy_router)
 app.include_router(platform_router)
 app.include_router(platform_deps_router)

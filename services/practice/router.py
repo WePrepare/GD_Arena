@@ -89,6 +89,7 @@ class PracticeCreate(BaseModel):
     format: Literal["open", "for_against", "case"] = "open"
     student_side: Literal["for", "against"] | None = None
     case_brief: str | None = Field(default=None, max_length=1500)
+    assessed: bool = False  # drive conditions: no hints, no drill
 
     @model_validator(mode="after")
     def check_format(self) -> "PracticeCreate":
@@ -147,6 +148,7 @@ async def create_practice(payload: PracticeCreate, db: SessionDep, user: Current
             video_required=False,
             mode="solo",
             personas=personas,
+            assessed=payload.assessed,
         ),
     )
     return SessionOut.model_validate(gd)

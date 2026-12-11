@@ -71,6 +71,7 @@ class ServerEvent(StrEnum):
     METRICS_UPDATED = "METRICS_UPDATED"
     # M14 FR-14.13: the latest ideas on the table, from the Observer's rolling state.
     IDEAS_UPDATED = "IDEAS_UPDATED"
+    NUDGE = "NUDGE"  # a private hint, practice only
     EVALUATION_COMPLETED = "EVALUATION_COMPLETED"
     NOTIFICATION = "NOTIFICATION"
     ERROR = "ERROR"

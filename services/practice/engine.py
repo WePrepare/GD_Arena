@@ -61,6 +61,8 @@ from dataclasses import dataclass
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker  # DB session types
 
 from services.ai_platform.bridge import UNNAMED_STUDENT
+from services.coaching import nudges
+from services.eventlog import service as eventlog
 from services.llm import LLMError, QuotaExhausted, get_persona_llm_provider
 from services.observability.context import trace_context
 from services.observability.recorder import chain, record, span
@@ -215,6 +217,8 @@ class PracticeRoom:
         self.playback_done = asyncio.Event()  # the browser finished playing the line
         # Someone (student or persona) has already wrapped the discussion up.
         self.concluded = False
+        self.assessed = False  # drive conditions: no hints
+        self.nudged_at = 0.0
         # A persona just put a question to another persona by name; that one answers next.
         self.pending_address: str | None = None
 
@@ -248,6 +252,7 @@ class PracticeRoom:
             self.personas = {p["label"]: p for p in gd.personas}
             self.moderator = panel.pick_moderator(self.personas)
             self._started_at_gd = gd
+            self.assessed = gd.assessed
             await self._restore(db)
         warm = getattr(get_persona_llm_provider(), "warm_up", None)
         if warm is not None and self.warming is None:
@@ -281,6 +286,26 @@ class PracticeRoom:
                 self.student_spoke_at = time.monotonic()
         self.opened = True  # the discussion was opened long ago: never open it again
         self.last_activity = time.monotonic()
+
+    async def _maybe_nudge(self, line: str) -> None:
+        """Send the student a private hint, if the rules call for one (FR-14)."""
+        now = time.monotonic()
+        hint = nudges.nudge(
+            line=line,
+            student_name=self.student_name,
+            silent_for=now - self.student_spoke_at,
+            since_last=now - self.nudged_at,
+            assessed=self.assessed,
+        )
+        if hint is None:
+            return
+        self.nudged_at = now
+        await self._send_json(server_frame(ServerEvent.NUDGE, self.sid, {"text": hint}))
+        async with self.factory() as db:
+            await eventlog.append(
+                db, self.session_id, eventlog.Kind.NUDGE, at=self._now(), data={"text": hint}
+            )
+            await db.commit()
 
     async def start_session(self, user) -> None:
         """Student pressed start: ready up and begin preparation."""
@@ -1099,6 +1124,7 @@ class PracticeRoom:
         if line.is_conclusion:
             self.concluded = True
         self.lines.append((persona["name"], text))
+        await self._maybe_nudge(text)
         self.pending_address = self._addressed(text, exclude=label)
         self.last_speaker = label
         self.last_activity = time.monotonic()
