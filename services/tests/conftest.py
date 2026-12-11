@@ -42,9 +42,12 @@ from services.common.config import settings  # settings, patched before the app 
 # before the service modules below import anything that reads the setting,
 # hence the deliberate mid-file imports.
 settings.bcrypt_rounds = 4
+# The stub's evidence is random, so the verifier is tested on its own.
+settings.evaluation_verifier = False
+settings.evaluation_graph_model = False
 settings.trace_enabled = False  # spans are covered by test_observability.py
 
-from services.auth import models as auth_models  # noqa: F401,E402  (registers tables)
+from services import all_models  # noqa: F401,E402  (registers tables)
 from services.common import events as events_module  # noqa: E402
 from services.common import redis_client  # noqa: E402
 from services.common.db import Base, get_session, get_session_factory  # noqa: E402

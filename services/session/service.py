@@ -60,6 +60,7 @@ from services.common.timeutil import as_utc, utcnow  # UTC-safe time helpers
 from services.metrics.engine import RESPONSE_WINDOW_SECONDS  # max gap that counts as a reply
 from services.notifications.models import NotificationKind  # notification types
 from services.notifications.service import notify  # create in-app notifications
+from services.eventlog import service as eventlog
 from services.session import repository as repo  # data access
 from services.session.models import DEFAULT_WEIGHTS, GDSession, Participant, SpeechEvent, Turn
 from services.session.schemas import (  # view/request shapes
@@ -137,6 +138,13 @@ async def _set_session_state(
     # Validate the move (raises InvalidStateTransition if illegal) before changing the row.
     gd.state = str(transition_session(current, target))
     await session.flush()
+    await eventlog.append(
+        session,
+        gd.id,
+        eventlog.Kind.PHASE,
+        at=elapsed_discussion_seconds(gd),
+        data={"state": gd.state},
+    )
     # Log every lifecycle change so a session's history can be rebuilt from the logs.
     logger.info(
         "session state changed",
@@ -188,6 +196,9 @@ async def create_session(session: AsyncSession, host: User, payload: SessionCrea
     gd = GDSession(
         mode=payload.mode,
         personas=payload.personas,
+        assessed=payload.assessed,
+        fill_with_ai=payload.fill_with_ai,
+        college_id=host.college_id,
         code=await _generate_code(session),
         host_id=host.id,
         topic=payload.topic.strip(),
@@ -844,6 +855,14 @@ async def record_speech_tracked(
 
     # Persist the turn right away so live displays and later evidence can read it.
     await repo.add_turn(session, turn)
+    await eventlog.append(
+        session,
+        gd.id,
+        eventlog.Kind.TURN,
+        at=start,
+        actor=candidate_label,
+        data={"end": end, "interrupted": turn.interrupted_label},
+    )
     # Announce the finished speech on the event bus.
     await publish(
         Event.SPEECH_ENDED,

@@ -43,7 +43,10 @@ async def list_segments(session: AsyncSession, session_id: uuid.UUID) -> list[Tr
         .where(TranscriptSegmentRow.session_id == session_id)
         .order_by(TranscriptSegmentRow.start, TranscriptSegmentRow.created_at)
     )
-    return list(result.scalars())
+    rows = list(result.scalars())
+    # A speaker with an accurate second pass is read from it alone.
+    second = {r.candidate_label for r in rows if r.pass_no == 2}
+    return [r for r in rows if r.pass_no == (2 if r.candidate_label in second else 1)]
 
 
 async def list_segments_for_chunk(

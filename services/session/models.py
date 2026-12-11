@@ -26,6 +26,7 @@ Used by: services/evaluation/agents/definitions.py, services/evaluation/service.
 Depends on: services/common/db.py, services/session/state.py
 """
 
+import secrets
 import uuid  # UUID primary keys
 from datetime import datetime  # timestamp column types
 from enum import StrEnum  # string enums stored as plain text
@@ -129,6 +130,17 @@ class GDSession(Base):
     personas: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
 
     # Current lifecycle state (SessionState); indexed because lobbies and workers filter by it.
+    # Casts the panel and the floor scheduler the same way when a moment is retried.
+    seed: Mapped[int] = mapped_column(
+        Integer, default=lambda: secrets.randbelow(2**31), nullable=False
+    )
+    assessed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    fill_with_ai: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    college_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    parent_session_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    retry_from_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    focus_skill: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    drill_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     state: Mapped[str] = mapped_column(
         String(20), default=SessionState.CREATED, index=True, nullable=False
     )

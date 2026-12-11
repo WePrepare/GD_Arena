@@ -35,6 +35,8 @@ class Role(StrEnum):
     CANDIDATE = "candidate"
     HOST = "host"
     ADMIN = "admin"
+    PLACEMENT = "placement_officer"
+    REVIEWER = "reviewer"
 
 
 class ExperienceLevel(StrEnum):
@@ -60,6 +62,8 @@ class User(Base):
     # Stored as text; defaults to the least-privileged role.
     role: Mapped[str] = mapped_column(String(20), default=Role.CANDIDATE, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)  # False = off
+    # Tenancy: a placement officer sees only their own college.
+    college_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

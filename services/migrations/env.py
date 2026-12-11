@@ -22,10 +22,9 @@ from alembic import context  # Alembic's runtime context (offline/online mode)
 from sqlalchemy.engine import Connection  # sync-style connection handed to Alembic
 
 # Importing the models registers them on Base.metadata for autogenerate.
-from services.auth import models as auth_models  # noqa: F401
+from services import all_models  # noqa: F401  (registers every table)
 from services.common.config import settings
 from services.common.db import Base, build_engine
-from services.observability import models as observability_models  # noqa: F401
 
 # Alembic's config object, which exposes the values in alembic.ini.
 config = context.config

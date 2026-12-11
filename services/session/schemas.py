@@ -62,6 +62,10 @@ class SessionCreate(BaseModel):
     # group means people in a lobby; solo means one student practising against AI personas.
     mode: Literal["group", "solo"] = "group"
     personas: list[dict] = Field(default_factory=list, max_length=5)
+    # Drive conditions: no hints, a fixed clock.
+    assessed: bool = False
+    # Hybrid room: AI takes the seats still empty when it starts (FR-4, FR-6).
+    fill_with_ai: bool = False
 
     @model_validator(mode="after")
     def check_capacity(self) -> "SessionCreate":

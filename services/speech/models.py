@@ -75,6 +75,8 @@ class TranscriptSegmentRow(Base):
     # Which processing window this segment fell into (design §14.2). Null until
     # the chunker claims it, so the Observer can find unprocessed speech.
     chunk_index: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
+    # 1 = live transcript, 2 = the accurate pass after the session (scored when present).
+    pass_no: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
