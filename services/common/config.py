@@ -174,9 +174,9 @@ class Settings(BaseSettings):
     alert_p95_ms: float = 20_000
     alert_reply_p95_ms: float = 6_000
     alert_cost_usd_per_hour: float = 1.0
-    # Privacy: delete a session's raw audio once its evaluation has completed.
-    # Transcripts, scores and reports are kept.
-    delete_audio_after_evaluation: bool = True
+    # Audio is kept for replay for `audio_retention_days`, then deleted by the
+    # retention job. True deletes it as soon as the report is written instead.
+    delete_audio_after_evaluation: bool = False
     # Deterministic score penalty per interruption a candidate made, and its cap.
     interruption_penalty_points: float = 2.0
     interruption_penalty_cap: float = 15.0

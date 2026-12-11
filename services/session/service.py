@@ -57,10 +57,10 @@ from services.common.errors import (  # 409 / state / 404 / 403 errors
 )
 from services.common.events import Event, publish  # domain events (never raise)
 from services.common.timeutil import as_utc, utcnow  # UTC-safe time helpers
+from services.eventlog import service as eventlog
 from services.metrics.engine import RESPONSE_WINDOW_SECONDS  # max gap that counts as a reply
 from services.notifications.models import NotificationKind  # notification types
 from services.notifications.service import notify  # create in-app notifications
-from services.eventlog import service as eventlog
 from services.session import repository as repo  # data access
 from services.session.models import DEFAULT_WEIGHTS, GDSession, Participant, SpeechEvent, Turn
 from services.session.schemas import (  # view/request shapes

@@ -90,6 +90,10 @@ class CandidateReport:
     progress: dict = field(default_factory=dict)
     # FR-14.15: the spec's six contribution measures, counted in code, each with its basis.
     spec_dimensions: dict = field(default_factory=dict)
+    # The six skills, the coaching plan and the versions that produced the report.
+    skills: dict = field(default_factory=dict)
+    coaching: dict = field(default_factory=dict)
+    versions: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         """The report as a plain dict for storage and the API."""

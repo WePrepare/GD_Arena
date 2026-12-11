@@ -20,6 +20,9 @@ Depends on:  common/config.py (settings), llm/base.py (the interface),
 """
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from services.common.config import settings
 from services.llm.base import LLMError, LLMProvider, LLMResult, QuotaExhausted
@@ -43,6 +46,17 @@ __all__ = [
 
 # Process-wide providers, created lazily on first use.
 _provider: LLMProvider | None = None
+# A provider for the calls inside one `use_llm_provider` block (a second judge).
+_override: ContextVar[LLMProvider | None] = ContextVar("llm_override", default=None)
+
+
+@contextmanager
+def use_llm_provider(provider: LLMProvider) -> Iterator[None]:
+    token = _override.set(provider)
+    try:
+        yield
+    finally:
+        _override.reset(token)
 
 
 def get_llm_provider() -> LLMProvider:
@@ -52,6 +66,8 @@ def get_llm_provider() -> LLMProvider:
     `LLM_PROVIDER` to `anthropic` or `openai` (plus `LLM_API_KEY` and a matching
     `LLM_MODEL`) for real evaluation.
     """
+    if (override := _override.get()) is not None:
+        return override
     global _provider
     # Build the provider once and reuse it for the life of the process.
     if _provider is None:

@@ -74,6 +74,7 @@ from langgraph.types import Send  # dynamic fan-out to one node run per agent
 
 from services.common.config import settings  # evaluation strategy, agentic flag
 from services.common.contracts import EvaluationOutput, RollingState, TranscriptSegment
+from services.evaluation import second_judge, verifier
 from services.evaluation.agents.base import AgentRun, run_agent, run_agent_batch  # run a specialist
 from services.evaluation.agents.definitions import ALL_AGENTS, select_agents  # agent roster
 from services.evaluation.aggregator import AggregatedScore, aggregate_session  # fixed formula
@@ -128,6 +129,8 @@ class EvaluationState(TypedDict, total=False):
     failures: list[str]
     conflicts: list[str]
     scores: dict[str, AggregatedScore]
+    disagreements: list[str]
+    not_enough_evidence: dict[str, list[str]]
     syntheses: Annotated[list[tuple[str, Synthesis]], operator.add]
 
 
@@ -314,6 +317,27 @@ async def revise_node(state: EvaluationState) -> dict[str, Any]:
     return {"outputs_by_candidate": outputs, "runs": new_runs, "failures": failures}
 
 
+async def second_opinion_node(state: EvaluationState) -> dict[str, Any]:
+    """A second model scores the same evidence; wide gaps are flagged."""
+    provider = second_judge.second_provider()
+    if provider is None:
+        return {}
+    agents = [ALL_AGENTS[name] for name in state["agent_names"]]
+    other = await second_judge.run_second(
+        agents, state["context"], state["packets"], _tools(state), provider
+    )
+    outputs, disagreements = second_judge.combine(state["outputs_by_candidate"], other)
+    return {"outputs_by_candidate": outputs, "disagreements": disagreements}
+
+
+async def verify_node(state: EvaluationState) -> dict[str, Any]:
+    """Delete claims whose quotes are missing or do not support them."""
+    if not settings.evaluation_verifier:
+        return {}
+    outputs, thin = await verifier.verify(state["outputs_by_candidate"], state["segments"])
+    return {"outputs_by_candidate": outputs, "not_enough_evidence": thin}
+
+
 def aggregate_node(state: EvaluationState) -> dict[str, Any]:
     """Design §31. A node, but not an agent — no model runs here.
 
@@ -334,6 +358,16 @@ def aggregate_node(state: EvaluationState) -> dict[str, Any]:
                 f"{left} evidence problem(s) left after critic review"
             )
     # Agents that disagree widely on the same dimension: preserve the doubt for a human.
+    for disagreement in state.get("disagreements") or []:
+        label = disagreement.split("/", 1)[0]
+        if label in scores:
+            scores[label].needs_human_review = True
+            scores[label].review_reasons.append(disagreement)
+    for label, dimensions in (state.get("not_enough_evidence") or {}).items():
+        if label in scores:
+            scores[label].review_reasons.append(
+                f"not enough evidence for: {', '.join(sorted(dimensions))}"
+            )
     for conflict in state.get("conflicts") or []:
         label = conflict.split("/", 1)[0]
         if label in scores:
@@ -397,6 +431,8 @@ def build_graph(checkpointer: Any | None = None):
     graph.add_node("collect", collect_node)
     graph.add_node("critic", critic_node)
     graph.add_node("revise", revise_node)
+    graph.add_node("second_opinion", second_opinion_node)
+    graph.add_node("verify", verify_node)
     graph.add_node("aggregate", aggregate_node)
     graph.add_node("synthesise", synthesise_node)
 
@@ -405,8 +441,12 @@ def build_graph(checkpointer: Any | None = None):
     graph.add_conditional_edges("plan", fan_out, ["evaluate"])
     graph.add_edge("evaluate", "collect")
     graph.add_conditional_edges("collect", has_any_output, ["critic", END])
-    graph.add_conditional_edges("critic", needs_revision, ["revise", "aggregate"])
-    graph.add_edge("revise", "aggregate")
+    graph.add_conditional_edges(
+        "critic", needs_revision, {"revise": "revise", "aggregate": "second_opinion"}
+    )
+    graph.add_edge("revise", "second_opinion")
+    graph.add_edge("second_opinion", "verify")
+    graph.add_edge("verify", "aggregate")
     graph.add_conditional_edges("aggregate", fan_out_synthesis, ["synthesise"])
     graph.add_edge("synthesise", END)
 

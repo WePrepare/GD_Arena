@@ -57,6 +57,7 @@ from sqlalchemy.ext.asyncio import AsyncSession  # database session
 from services.ai_platform import skill_graph as platform_skill_graph  # send results to M04
 from services.ai_platform.bridge import platform_subject  # map a GD account to a platform student
 from services.auth import repository as auth_repo  # load participants' user accounts
+from services.coaching import service as coaching
 from services.common.config import settings  # engine, versions, penalty settings
 from services.common.contracts import (  # validated data shapes
     EvaluationArtifacts,
@@ -72,7 +73,11 @@ from services.common.errors import ConflictError, NotFoundError  # 409 / 404
 from services.common.events import Event, publish  # announce evaluation.* events
 from services.common.storage import get_object_store
 from services.common.timeutil import utcnow  # delete raw audio after evaluation
-from services.evaluation import queue  # enqueue jobs for the worker
+from services.evaluation import (
+    contribution_graph,
+    queue,  # enqueue jobs for the worker
+    skills,
+)
 from services.evaluation import repository as repo  # job/score/report data access
 from services.evaluation.agents.definitions import select_agents  # agents for the GD type
 from services.evaluation.aggregator import aggregate_session, normalise_weights  # fixed formula
@@ -107,6 +112,7 @@ from services.session.state import (
     transition_session,
 )
 from services.speech import repository as speech_repo  # audio chunk rows
+from services.speech import second_pass
 from services.speech.service import get_transcript  # the raw transcript
 
 logger = logging.getLogger(__name__)
@@ -370,6 +376,9 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     # 1. Finalise the inputs (design §18): transcript, rolling state, metrics.
     # First let the Observer finish any audio chunks it hadn't processed yet.
     await observer_service.process_pending_chunks(session, gd, up_to_end=True)
+    seated = await session_repo.list_active_participants(session, gd.id)
+    hint = "Group discussion. " + gd.topic + ". " + ", ".join(p.display_name for p in seated)
+    await second_pass.run(session, gd.id, hint[:800])
     segments = await get_transcript(session, gd.id)
     metrics = await metrics_service.build_metrics(session, gd.id)
     state = await observer_service.current_state(session, gd.id)
@@ -497,6 +506,8 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     # computed score through tools and writes the narrative; it cannot change a
     # number (claude.md invariant 5).
     syntheses = outcome.syntheses
+    async with chain("contribution graph", purpose="evaluation", session_id=str(gd.id)):
+        contributions = await contribution_graph.build(segments, set(metrics.per_candidate))
 
     # One report per candidate: scores + evidence + feedback + narrative + entry moments.
     for label, score in scores.items():
@@ -516,6 +527,20 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
             report.progress = progress(
                 score.dimensions, [p.dimensions for p in past if p.job_id != job.id]
             )
+        report.skills = skills.compute(
+            label,
+            contributions,
+            metrics.per_candidate[label],
+            report.entry_moments,
+            seats=len(metrics.per_candidate),
+            names=[n for other, n in speaker_names.items() if other != label],
+            duration_seconds=float(gd.duration_seconds),
+        )
+        report.versions = _versions(job)
+        if user_ids.get(label):
+            report.coaching = await coaching.after_report(
+                session, gd, user_ids[label], report.skills, report.entry_moments
+            )
         await repo.add_report(
             session,
             Report(
@@ -534,6 +559,8 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     # Who each label is, AI panelists included, so the domination index and the
     # discourse graph can name people rather than show "P2".
     body["names"] = speaker_names
+    body["contribution_graph"] = contributions
+    body["versions"] = _versions(job)
     # The group report agent writes the narrative; every figure in `body` stays computed.
     async with chain(
         "group report", purpose="group_report", session_id=str(gd.id), run=run_tag
@@ -615,6 +642,19 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
         await session.commit()
         await platform_skill_graph.send_results(str(gd.id), scores, segments, subjects)
     return job
+
+
+def _versions(job: EvaluationJob) -> dict:
+    """What produced this report, so a disputed score can be reproduced (NFR-26)."""
+    return {
+        "evaluation": job.evaluation_version,
+        "rubric": job.rubric_version,
+        "prompt": job.prompt_version,
+        "agent": job.agent_version,
+        "judge_model": settings.llm_model if settings.llm_provider != "stub" else "stub",
+        "second_judge_model": settings.second_judge_model or None,
+        "verified": settings.evaluation_verifier,
+    }
 
 
 async def purge_audio(session: AsyncSession, session_id: uuid.UUID) -> None:

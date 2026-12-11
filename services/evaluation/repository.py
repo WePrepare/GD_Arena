@@ -21,7 +21,6 @@ Depends on:  evaluation/models.py (the four tables).
 """
 
 import uuid  # id types
-
 from datetime import timedelta
 
 from sqlalchemy import or_, select, update

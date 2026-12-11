@@ -45,9 +45,9 @@ from sqlalchemy.ext.asyncio import AsyncSession  # database session
 from services.common.contracts import TranscriptSegment, validate_contract  # transcript contract
 from services.common.events import Event, publish  # announce transcript.created
 from services.common.storage import audio_key, get_object_store  # keep raw audio for retries
+from services.eventlog import service as eventlog
 from services.observability.recorder import span as trace_span  # time the speech-to-text call
 from services.session.models import GDSession  # session row type
-from services.eventlog import service as eventlog
 from services.speech import repository as repo  # data access
 from services.speech.chunking import chunk_index_for  # which 45s window a time falls in
 from services.speech.diarization import map_to_session_clock  # chunk time -> session time
