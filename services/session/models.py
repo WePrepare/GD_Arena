@@ -136,6 +136,8 @@ class GDSession(Base):
     )
     assessed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     fill_with_ai: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # "open" or "fishbowl" (needs the panel worker).
+    room_format: Mapped[str] = mapped_column(String(16), default="open", nullable=False)
     college_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     parent_session_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     retry_from_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)

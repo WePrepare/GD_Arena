@@ -56,16 +56,18 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker  # DB session types
 
 from services.ai_platform.bridge import UNNAMED_STUDENT
+from services.briefs import service as briefs
 from services.coaching import nudges
 from services.eventlog import service as eventlog
 from services.llm import LLMError, QuotaExhausted, get_persona_llm_provider
 from services.observability.context import trace_context
 from services.observability.recorder import chain, record, span
+from services.panel_worker.lines import guard
 from services.practice import panel
 from services.practice import timing as clock
 from services.realtime.hub import hub
@@ -887,6 +889,9 @@ class PracticeRoom:
         async with self.factory() as db:
             gd = await session_service.require_session(db, self.session_id)
             topic = gd.topic
+            facts = await briefs.approved_facts(db, topic)
+        if facts:
+            topic = f"{topic}\nFacts you may cite (nothing else with a number):\n{facts}"
         provider = get_persona_llm_provider()
         # The plain-text path where the provider has one (abhinav, arena-fast): no
         # JSON to wrap the words in, so the line comes back as soon as it is said.
@@ -936,6 +941,9 @@ class PracticeRoom:
                     text=text,
                     is_conclusion=bool(result.data.get("is_conclusion", False)),
                 )
+        if facts and line.speak:
+            checked = guard(line.text, facts, "")
+            line = replace(line, text=checked, speak=bool(checked))
         logger.info(
             "persona line generated",
             extra={

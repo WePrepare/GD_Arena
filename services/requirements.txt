@@ -26,3 +26,6 @@ edge-tts==7.3.1
 # sqlmodel is pinned because ai-core's own range would lift pydantic past 2.10.
 ai-core @ git+https://github.com/WePrepare/Platform_Core@v0.38.0#subdirectory=python
 sqlmodel==0.0.22
+
+# AWS: S3, SQS and Polly (used only when configured).
+boto3==1.44.22

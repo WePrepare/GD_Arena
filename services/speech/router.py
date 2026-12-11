@@ -129,6 +129,8 @@ async def upload_audio(
     # Audio only counts during the live discussion.
     if SessionState(gd.state) is not SessionState.LIVE:
         raise ConflictError("audio can only be ingested while the session is live")
+    if gd.fill_with_ai:
+        raise ConflictError("the panel worker records this room")
 
     # Read the whole upload so its size can be checked before storing it.
     payload = await audio.read()

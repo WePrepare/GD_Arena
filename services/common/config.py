@@ -224,7 +224,6 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 0  # per client; 0 = off
 
     # --- Panel worker ----------------------------------------------------------
-    panel_agent_name: str = "gd-panel"
     reconnect_hold_seconds: float = 60.0
 
     cors_origins: list[str] = Field(default_factory=list)

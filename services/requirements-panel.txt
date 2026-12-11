@@ -1,0 +1,7 @@
+# The panel worker only (its own image): LiveKit Agents pulls newer libraries
+# than the API pins, so it is not part of requirements.txt.
+-r requirements.txt
+livekit==1.2.1
+livekit-api==2.0.1
+livekit-agents==1.9.1
+boto3==1.44.22

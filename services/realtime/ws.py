@@ -260,6 +260,9 @@ async def session_socket(
                     gd = await session_repo.get_session_by_id(db, session_id)
                     # Never let the end precede the start, even if the clocks round.
                     end = max(session_service.elapsed_discussion_seconds(gd), speaking_since)
+                    if gd.fill_with_ai:  # the panel worker records this room
+                        speaking_since = None
+                        continue
                     # Persisted immediately — the metrics engine computes
                     # speaking time from these rows, never from an estimate.
                     _, changed = await session_service.record_speech_tracked(

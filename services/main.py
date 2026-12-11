@@ -43,6 +43,7 @@ from sqlalchemy import text  # raw SELECT 1 for the health check
 from services.ai_platform.bridge import router as platform_router
 from services.ai_platform.deps import router as platform_deps_router
 from services.auth.router import router as auth_router
+from services.briefs.router import router as briefs_router
 from services.coaching.router import router as coaching_router
 from services.common.config import settings
 from services.common.db import engine
@@ -179,6 +180,7 @@ app.include_router(simulation_router)
 app.include_router(practice_router)
 app.include_router(observability_router)
 app.include_router(topics_router)
+app.include_router(briefs_router)
 app.include_router(coaching_router)
 app.include_router(privacy_router)
 app.include_router(platform_router)

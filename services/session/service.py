@@ -200,6 +200,7 @@ async def create_session(session: AsyncSession, host: User, payload: SessionCrea
         personas=payload.personas,
         assessed=payload.assessed,
         fill_with_ai=payload.fill_with_ai,
+        room_format=payload.room_format,
         college_id=host.college_id,
         code=await _generate_code(session),
         host_id=host.id,

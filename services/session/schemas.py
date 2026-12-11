@@ -66,12 +66,13 @@ class SessionCreate(BaseModel):
     assessed: bool = False
     # Hybrid room: AI takes the seats still empty when it starts (FR-4, FR-6).
     fill_with_ai: bool = False
+    room_format: Literal["open", "fishbowl"] = "open"
 
     @model_validator(mode="after")
     def check_capacity(self) -> "SessionCreate":
         """Group sessions need >= 2 people and min cannot exceed max."""
         # Group discussions need at least two people; solo practice is exempt.
-        if self.mode == "group" and self.min_participants < 2:
+        if self.mode == "group" and self.min_participants < 2 and not self.fill_with_ai:
             raise ValueError("a group discussion needs at least 2 participants")
         # A lobby that can never reach its own minimum could never start.
         if self.min_participants > self.max_participants:
