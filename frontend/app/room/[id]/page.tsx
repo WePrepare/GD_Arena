@@ -111,8 +111,10 @@ export default function RoomPage() {
   // The panel is cast when the room opens, after the session was first loaded.
   const caption = media.caption;
   useEffect(() => {
-    if (caption && !session?.ai_seats?.some((s) => s.label === caption.label)) void load();
-  }, [caption, session?.ai_seats, load]);
+    if (!caption || !session) return;
+    const known = [...(session.ai_seats ?? []), ...session.participants.map((p) => ({ label: p.candidate_label }))];
+    if (!known.some((s) => s.label === caption.label)) void load();
+  }, [caption, session, load]);
 
   const [transcript, setTranscript] = useState<TranscriptOut | null>(null);
   const latestFrame = socket.events[0];
@@ -260,8 +262,9 @@ export default function RoomPage() {
           <Notices notices={socket.notices} nameOf={nameOf} />
           <IdeasStrip ideas={socket.ideas} />
           {(isLive || Object.keys(socket.floor).length > 0) && (
-            <FloorBars floor={socket.floor} order={seats.map((s) => s.label)} nameOf={nameOf} />
+            <FloorBars floor={media.floor ?? socket.floor} order={seats.map((s) => s.label)} nameOf={nameOf} />
           )}
+          {session.fill_with_ai && !observing && isLive && <TypeOrRaise send={media.send} />}
 
           {error && <div className="alert alert--error">{error}</div>}
           {/* A watching host publishes nothing, so a missing media server (e.g. no
@@ -444,6 +447,40 @@ function ControlButton({
 }
 
 /** Private notes for this discussion, kept in the browser and never sent anywhere. */
+function TypeOrRaise({
+  send,
+}: {
+  send: (message: { type: "HAND" } | { type: "TYPED"; text: string }) => Promise<void>;
+}) {
+  const [text, setText] = useState("");
+  return (
+    <form
+      className="row row--wrap"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!text.trim()) return;
+        void send({ type: "TYPED", text });
+        setText("");
+      }}
+    >
+      <button type="button" className="secondary" onClick={() => void send({ type: "HAND" })}>
+        Raise hand
+      </button>
+      <input
+        aria-label="Type your point"
+        placeholder="Or type your point…"
+        maxLength={600}
+        style={{ flex: 1, minWidth: "12rem" }}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+      />
+      <button type="submit" className="secondary">
+        Send
+      </button>
+    </form>
+  );
+}
+
 function useNotes(sessionId: string): [string, (value: string) => void] {
   const key = `gd-notes-${sessionId}`;
   const [value, setValue] = useState("");

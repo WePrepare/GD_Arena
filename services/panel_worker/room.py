@@ -20,7 +20,16 @@ from services.common.storage import audio_key, get_object_store
 from services.eventlog import service as eventlog
 from services.llm.base import LLMError
 from services.panel_worker import hearing, lines
-from services.panel_worker.floor import Conduct, Floor, fill_seats, inner_circle
+from services.panel_worker.floor import (
+    AI_RUN_LIMIT,
+    Conduct,
+    Floor,
+    fill_seats,
+    inner_circle,
+)
+from services.practice import panel
+from services.practice import timing as clock
+from services.practice.engine import MAX_TYPED_CHARS, estimate_seconds
 from services.practice.personas import PRESETS, resolve_personas
 from services.session import repository as session_repo
 from services.session import service as session_service
@@ -37,6 +46,8 @@ HYBRID_SEATS = 5
 _MUTE_LINE = "Let's keep this about the ideas. I'm muting that seat for a minute."
 _WARN_LINE = "Let's keep this about the ideas, not each other."
 _REMOVE_LINE = "I'm removing that seat. Let's carry on."
+_OVERLAP_LINE = "One at a time, please, so that every point is heard."
+OVERLAPS_BEFORE_REMINDER = 3
 MUTE_SECONDS = 60.0
 
 
@@ -87,6 +98,10 @@ class PanelRoom:
         self.format = "open"
         self.duration = 0
         self.inner: set[str] = set()
+        self.hands: list[str] = []
+        self.overlaps = 0
+        self.redirects = 0
+        self.closed = False
 
     # ------------------------------------------------------------------ setup
 
@@ -162,6 +177,8 @@ class PanelRoom:
     async def _human_started(self, label: str) -> None:
         began = self._clock()
         self.floor.speaking_humans.add(label)
+        if len(self.floor.speaking_humans) > 1:
+            self.overlaps += 1
         if self.speaking_task and not self.speaking_task.done():
             # A human always wins the floor.
             self.speaking_task.cancel()
@@ -185,13 +202,42 @@ class PanelRoom:
         text = " ".join(u.text.strip() for u in result.utterances).strip() if result else ""
         confidence = min((u.confidence for u in result.utterances), default=0.0) if result else 0
         await self._record(label, utterance.start, utterance.end, text, confidence, wav)
-        if not text:
-            return
+        if text:
+            await self._answer(label, text)
+
+    async def _answer(self, label: str, text: str) -> None:
+        """A person has made a point: show it, then decide what the panel does."""
+        await self.media.tell({"type": "CAPTION", "label": label, "text": text})
         action = self.conduct.note(label, text)
         if action:
             await self._act_on_conduct(label, action)
         elif not self.floor.speaking_humans:
             self.speaking_task = asyncio.create_task(self.take_turn(finished_at=self._clock()))
+
+    def _busy(self) -> bool:
+        return bool(
+            self.floor.speaking_humans
+            or (self.speaking_task and not self.speaking_task.done())
+        )
+
+    async def on_data(self, label: str, message: dict) -> None:
+        """A raised hand or a typed point from a person in the room."""
+        if label not in self.floor.humans or self.muted_until.get(label, 0.0) > self.now():
+            return
+        if message.get("type") == "HAND":
+            if label not in self.hands:
+                self.hands.append(label)
+                await self._log(eventlog.Kind.HAND, actor=label, data={})
+            if not self._busy():
+                self.speaking_task = asyncio.create_task(self.take_turn())
+        elif message.get("type") == "TYPED":
+            text = " ".join(str(message.get("text", "")).split())[:MAX_TYPED_CHARS]
+            if not text:
+                return
+            # A typed turn holds the floor for as long as saying it would take.
+            start = self.now()
+            await self._record(label, start, start + estimate_seconds(text), text, 1.0)
+            await self._answer(label, text)
 
     async def _act_on_conduct(self, label: str, action: str) -> None:
         await self._log(eventlog.Kind.CONDUCT, actor=label, data={"action": action})
@@ -262,11 +308,19 @@ class PanelRoom:
 
     # ------------------------------------------------------------------ the panel
 
+    def _timing(self) -> clock.Timing:
+        return clock.timing_for(self.now(), self.duration)
+
+    def closing_due(self) -> bool:
+        phase = self._timing().phase
+        return not self.closed and phase in (clock.WRAP_UP, clock.FINAL)
+
     def _hint(self) -> str:
         return "Group discussion. " + ", ".join(self.names.values()) + "."
 
     async def _write(self, label: str, cue: str | None = None, target: str = "") -> str:
         persona = self.floor.personas[label]
+        when = self._timing()
         return await lines.write_line(
             persona,
             topic=self.topic,
@@ -277,6 +331,8 @@ class PanelRoom:
             is_moderator=label == self.floor.moderator,
             cue=cue,
             target=self.names.get(target, target),
+            clock_guidance=clock.guidance(when, self.closed),
+            max_words=clock.word_budget(when),
         )
 
     def _pcm(self, label: str, text: str) -> AsyncIterator[bytes]:
@@ -285,9 +341,39 @@ class PanelRoom:
         pcm = getattr(tts, "pcm", None)
         return pcm(text, voice) if pcm else self.media.decode(tts.stream(text, voice))
 
+    def _moderator_duty(self) -> tuple[str, str, str] | None:
+        """What the moderator must do before anyone else bids."""
+        moderator = self.floor.moderator
+        if moderator is None or self.floor.speaking_humans:
+            return None
+        if self.hands:
+            target = self.hands.pop(0)
+            self.floor.ai_run = AI_RUN_LIMIT  # nobody but the invited person follows
+            return moderator, "hand", target
+        if self.closing_due():
+            return moderator, "close", ""
+        total = sum(self.floor.floor_time.values())
+        if total >= panel.REDIRECT_AFTER_SECONDS and self.redirects < panel.MAX_REDIRECTS:
+            held = {k: self.floor.floor_time.get(k, 0.0) for k in self.floor.humans}
+            loudest = max(held, key=held.get, default=None)
+            if loudest and held[loudest] / total > panel.DOMINANT_SHARE:
+                others = [k for k in [*self.floor.humans, *self.floor.personas] if k != loudest]
+                if others:
+                    self.redirects += 1
+                    quiet = min(others, key=lambda k: self.floor.floor_time.get(k, 0.0))
+                    return moderator, "redirect", quiet
+        return None
+
     async def take_turn(self, finished_at: float | None = None) -> str | None:
         """Grant the floor to an AI seat and speak. Returns the seat, or None."""
-        label, cue, target = self.floor.grant(self.now())
+        if self._timing().phase == clock.OVER:
+            return None
+        if self.overlaps >= OVERLAPS_BEFORE_REMINDER and not self.floor.speaking_humans:
+            self.overlaps = 0
+            if self.floor.moderator:
+                await self._say(self.floor.moderator, _OVERLAP_LINE)
+                return self.floor.moderator
+        label, cue, target = self._moderator_duty() or self.floor.grant(self.now())
         if label is None:
             return None
         await self._log(eventlog.Kind.FLOOR, actor=label, data={"cue": cue})
@@ -314,6 +400,8 @@ class PanelRoom:
                     "prepared": prepared is not None,
                 },
             )
+        if cue == "close":
+            self.closed = True
         await self._say(label, text, audio)
         return label
 
@@ -370,6 +458,8 @@ class PanelRoom:
         if text:
             self.history.append((self.names.get(label, label), text))
         self.floor.spoke(label, start, end, text)
+        floor_time = {k: round(v, 1) for k, v in self.floor.floor_time.items()}
+        await self.media.tell({"type": "FLOOR", "floor": floor_time})
 
     async def _log(self, kind: eventlog.Kind, *, actor: str = "", data: dict) -> None:
         if kind is eventlog.Kind.LATENCY:
@@ -392,15 +482,12 @@ class PanelRoom:
                     continue
                 self.release_seats()
                 await self.rotate()
-                busy = self.floor.speaking_humans or (
-                    self.speaking_task and not self.speaking_task.done()
-                )
-                if busy:
+                if self._busy():
                     quiet_since = self._clock()
                 elif not opened and self.floor.moderator:
                     opened = True
                     self.speaking_task = asyncio.create_task(self._open())
-                elif self._clock() - quiet_since >= idle_after:
+                elif self.closing_due() or self._clock() - quiet_since >= idle_after:
                     quiet_since = self._clock()
                     self.speaking_task = asyncio.create_task(self.take_turn())
         finally:

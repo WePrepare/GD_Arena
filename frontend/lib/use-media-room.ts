@@ -52,6 +52,7 @@ export interface MediaState {
   caption: { label: string; text: string } | null;
   inner: string[] | null;
   leftSeats: string[];
+  floor: Record<string, number> | null;
 }
 
 /** Join the LiveKit room and record the local microphone in windows for transcription. */
@@ -74,6 +75,7 @@ export function useMediaRoom(
     caption: null,
     inner: null,
     leftSeats: [],
+    floor: null,
   });
 
   const roomRef = useRef<import("livekit-client").Room | null>(null);
@@ -175,6 +177,7 @@ export function useMediaRoom(
           const message = JSON.parse(new TextDecoder().decode(payload));
           setState((prev) => {
             if (message.type === "CAPTION") return { ...prev, caption: message };
+            if (message.type === "FLOOR") return { ...prev, floor: message.floor };
             if (message.type === "FISHBOWL") return { ...prev, inner: message.inner };
             if (message.type === "SEAT_LEFT")
               return { ...prev, leftSeats: [...prev.leftSeats, message.label] };
@@ -322,7 +325,13 @@ export function useMediaRoom(
     setState((prev) => ({ ...prev, cameraEnabled: next }));
   }, []);
 
-  return { ...state, toggleMic, toggleCamera, attachRemoteMedia, localVideoRef };
+  /** A raised hand or a typed point, for the panel worker. */
+  const send = useCallback(async (message: { type: "HAND" } | { type: "TYPED"; text: string }) => {
+    const data = new TextEncoder().encode(JSON.stringify(message));
+    await roomRef.current?.localParticipant.publishData(data, { reliable: true });
+  }, []);
+
+  return { ...state, send, toggleMic, toggleCamera, attachRemoteMedia, localVideoRef };
 }
 
 /** The first audio container/codec this browser's MediaRecorder supports. */

@@ -88,4 +88,6 @@ module "observability" {
   queue_name      = module.data.queue_name
   dead_queue_name = module.data.dead_queue_name
   grafana         = var.grafana
+
+  monthly_budget_usd = var.monthly_budget_usd
 }

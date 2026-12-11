@@ -68,6 +68,7 @@ async def write_line(
     cue: str | None = None,
     target: str = "",
     clock_guidance: str = "",
+    max_words: int = MAX_WORDS,
 ) -> str:
     question = history[-1][1] if history else ""
     system = panel.persona_system(
@@ -75,7 +76,7 @@ async def write_line(
         student=student,
         others=others,
         topic=f"{topic}\nFacts you may cite (nothing else with a number):\n{brief or '(none)'}",
-        max_words=MAX_WORDS,
+        max_words=min(max_words, MAX_WORDS),
         clock_guidance=clock_guidance,
         is_moderator=is_moderator,
         cue=cue,

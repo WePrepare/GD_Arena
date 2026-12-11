@@ -91,7 +91,19 @@ dependencies resolving, and the Terraform files' syntax and cross-references.
   the repository is a synthetic example.
 - A college pilot, and reviewing consent wording against the DPDP Act with
   someone qualified.
-- Delivery measures (pace, fillers) as an M17 contract that is not defined yet.
+- Sending results to M16 and M17, and delivery measures: those contracts are
+  not defined here. Only the M04 link exists.
+
+## Known limits against the plan
+
+- In rooms with AI seats, speech is transcribed when a person stops speaking,
+  not streamed. Captions can trail by more than the 1 second target, and the
+  end-of-turn check cannot yet read half-finished sentences (the code for it is
+  in `panel_worker/hearing.py`, waiting for a streaming transcriber).
+- Raise hand and typing work in AI-filled and solo rooms, not peers-only rooms.
+- Accuracy, fairness (accents, mixed Hindi and English), accessibility and
+  device targets in the plan have not been measured.
+- Repeat scoring: `python -m services.evaluation.golden_run --reruns 5`.
 
 ## Left out on purpose
 

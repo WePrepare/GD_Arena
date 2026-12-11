@@ -91,3 +91,8 @@ variable "grafana" {
   type    = bool
   default = false
 }
+
+variable "monthly_budget_usd" {
+  type    = number
+  default = 100
+}

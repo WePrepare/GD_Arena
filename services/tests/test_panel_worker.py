@@ -205,3 +205,34 @@ async def test_a_brief_is_used_only_once_a_person_approves_it(
         assert "Rent" in await briefs.approved_facts(db, topic)
     refused = await client.get("/api/v1/briefs", headers=candidate_auth)
     assert refused.status_code == 403
+
+
+async def test_hands_typing_and_closing_in_a_live_room(client, candidate_auth, session_factory):
+    sid = await _hybrid_room(client, candidate_auth, session_factory)
+    now = [0.0]
+    media = FakeMedia()
+    room = PanelRoom(sid, session_factory, media, clock=lambda: now[0])
+    assert await room.load()
+
+    await room.on_data("A", {"type": "TYPED", "text": "Offices help new joiners learn."})
+    await room.speaking_task
+    assert {"CAPTION", "FLOOR"} <= {m["type"] for m in media.told}
+    async with session_factory() as db:
+        said = [s.text for s in await speech_service.get_transcript(db, sid)]
+    assert "Offices help new joiners learn." in said
+
+    await room.on_data("A", {"type": "HAND"})
+    await room.speaking_task
+    async with session_factory() as db:
+        cues = [e.data.get("cue") for e in await eventlog.read(db, sid, kinds=(eventlog.Kind.FLOOR,))]
+    assert cues[-1] == "hand"
+    assert room.floor.grant(room.now())[0] is None  # the floor waits for them
+
+    assert not room.closing_due()
+    now[0] += room.duration - 40  # into the wrap-up
+    assert room.closing_due()
+    assert await room.take_turn() == room.floor.moderator
+    assert room.closed and not room.closing_due()
+    now[0] += 60
+    assert await room.take_turn() is None  # nothing after the buzzer
+    await room.close()

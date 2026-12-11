@@ -5,6 +5,7 @@ left at once. On shutdown the worker drains: it finishes its rooms first.
 """
 
 import asyncio
+import json
 import logging
 import uuid
 
@@ -57,6 +58,17 @@ async def entrypoint(ctx: JobContext) -> None:
         if task := listening.pop(participant.identity, None):
             task.cancel()
         later(panel.on_leave(participant.identity))
+
+    @ctx.room.on("data_received")
+    def on_data(packet: rtc.DataPacket) -> None:
+        if packet.participant is None:
+            return
+        try:
+            message = json.loads(packet.data)
+        except ValueError:
+            return
+        if isinstance(message, dict):
+            later(panel.on_data(packet.participant.identity, message))
 
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
     try:

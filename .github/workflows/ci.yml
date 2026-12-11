@@ -54,6 +54,15 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
 
+  secrets-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No secrets in the repository
+        run: docker run --rm -v "$PWD:/src" aquasec/trivy:latest fs --scanners secret --exit-code 1 /src
+      - name: Known vulnerabilities and risky settings (report only)
+        run: docker run --rm -v "$PWD:/src" aquasec/trivy:latest fs --scanners vuln,misconfig --severity HIGH,CRITICAL /src
+
   terraform:
     runs-on: ubuntu-latest
     steps:
