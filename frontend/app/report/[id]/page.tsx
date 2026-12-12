@@ -132,7 +132,7 @@ export default function ReportPage() {
           <h1>{waiting ? "Discussion complete" : isHost ? "Results" : "Your feedback"}</h1>
           <p>
             {session.topic}
-            <span className="print-only"> · GD Platform · generated {new Date().toLocaleString()}</span>
+            <span className="print-only"> · WePrepare · generated {new Date().toLocaleString()}</span>
           </p>
         </div>
       </header>
