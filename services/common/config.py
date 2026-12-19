@@ -6,8 +6,9 @@ Everything defaults to localhost. This project is never deployed — see the
 
 from functools import lru_cache
 from pathlib import Path
+from typing import ClassVar
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +19,16 @@ class Settings(BaseSettings):
         env_file=REPO_ROOT / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
+    )
+
+    #: Secrets whose shipped defaults are public (they are in this file). Outside
+    #: APP_ENV=local each must be set, or the app refuses to start (Deployment_Analysis
+    #: readiness scan, high: anyone could sign a session JWT or a LiveKit token).
+    DEFAULTED_SECRETS: ClassVar[tuple[str, ...]] = (
+        "jwt_secret",
+        "livekit_api_secret",
+        "postgres_password",
+        "minio_root_password",
     )
 
     app_env: str = "local"
@@ -110,6 +121,19 @@ class Settings(BaseSettings):
     @property
     def allowed_origins(self) -> list[str]:
         return self.cors_origins or [self.frontend_origin]
+
+    @model_validator(mode="after")
+    def _no_default_secrets_outside_local(self) -> "Settings":
+        if self.app_env == "local":
+            return self
+        fields = type(self).model_fields
+        weak = [n for n in self.DEFAULTED_SECRETS if getattr(self, n) == fields[n].default]
+        if weak:
+            raise ValueError(
+                f"APP_ENV={self.app_env}: set {', '.join(n.upper() for n in weak)}; "
+                "the defaults in services/common/config.py are public"
+            )
+        return self
 
 
 @lru_cache
