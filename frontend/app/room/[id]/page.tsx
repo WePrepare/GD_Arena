@@ -15,17 +15,33 @@
  * is claude.md invariant 1 as the user experiences it.
  */
 
-import { useParams, useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useParams, useRouter } from "next/navigation";  // read the id; move to the report
+import { useCallback, useEffect, useRef, useState } from "react";
 
-import { ObserverCard } from "@/app/observer-card";
-import { TranscriptCard } from "@/app/transcript-card";
-import { ApiError, sessions } from "@/lib/api";
-import { useAuth } from "@/lib/auth-context";
-import { useMediaRoom } from "@/lib/use-media-room";
-import { formatClock, useSessionSocket } from "@/lib/use-session-socket";
+import {
+  ArenaHeader,
+  FloorBars,
+  hueFor,
+  IdeasStrip,
+  MeetButton,
+  Notices,
+  RoundTable,
+  type SeatInfo,
+} from "@/app/immersive/parts";  // room building blocks
+import { Icon, type IconName } from "@/app/icons";  // icon set
+import { ObserverCard } from "@/app/observer-card";  // live Observer notes tab
+import { ApiError, sessions } from "@/lib/api";  // session calls and error type
+import { useAuth } from "@/lib/auth-context";  // current user
+import { useDuck } from "@/lib/use-duck";
+import { useMediaRoom } from "@/lib/use-media-room";  // LiveKit room + recording hook
+import { useAgentVoicesMuted } from "@/lib/agent-audio";  // mute AI voices
+import { useSessionSocket } from "@/lib/use-session-socket";  // control-plane WebSocket hook
 import type { GDSession, MediaToken, TranscriptOut } from "@/lib/types";
 
+/**
+ * The live group discussion: round table, video strip, controls, live transcript, people and
+ * Observer tabs.
+ */
 export default function RoomPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
@@ -35,9 +51,14 @@ export default function RoomPage() {
   const [credentials, setCredentials] = useState<MediaToken | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [ending, setEnding] = useState(false);
+  const [tab, setTab] = useState<"transcript" | "people" | "observer">("transcript");
+  const [notes, setNotes] = useNotes(id);
+  const feedRef = useRef<HTMLDivElement | null>(null);
 
   const socket = useSessionSocket(id ?? null);
+  const [voicesMuted, setVoicesMuted] = useAgentVoicesMuted();
 
+  /** Load the session row (returns it so callers can use it immediately). */
   const load = useCallback(async () => {
     try {
       const loaded = await sessions.get(id);
@@ -78,22 +99,39 @@ export default function RoomPage() {
 
   const media = useMediaRoom(id ?? null, credentials, {
     video: session?.video_required ?? true,
-    startedAt: observing ? null : startedAt,
+    // With AI seats the panel worker records the room, so the browser uploads nothing.
+    startedAt: observing || session?.fill_with_ai ? null : startedAt,
     publish: !observing,
   });
 
   // Live transcript: fetched once the discussion is running, then refetched
   // whenever the server announces a newly transcribed window.
+  useDuck(Boolean(session?.fill_with_ai) && !observing && isLive);
+
+  // The panel is cast when the room opens, after the session was first loaded.
+  const caption = media.caption;
+  useEffect(() => {
+    if (!caption || !session) return;
+    const known = [...(session.ai_seats ?? []), ...session.participants.map((p) => ({ label: p.candidate_label }))];
+    if (!known.some((s) => s.label === caption.label)) void load();
+  }, [caption, session, load]);
+
   const [transcript, setTranscript] = useState<TranscriptOut | null>(null);
   const latestFrame = socket.events[0];
   useEffect(() => {
     if (!isLive) return;
-    if (transcript && latestFrame?.type !== "TRANSCRIPT_APPENDED") return;
+    if (transcript && !session?.fill_with_ai && latestFrame?.type !== "TRANSCRIPT_APPENDED") return;
     sessions
       .transcript(id)
       .then(setTranscript)
       .catch(() => {}); // Display-only; the report shows the full transcript later.
-  }, [isLive, latestFrame, id]);
+  }, [isLive, latestFrame, caption, id]);
+
+  // Keep the feed pinned to the newest line.
+  const lineCount = transcript?.lines.length ?? 0;
+  useEffect(() => {
+    if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
+  }, [lineCount, tab]);
 
   // When the session ends, everyone moves to the report together.
   useEffect(() => {
@@ -105,6 +143,7 @@ export default function RoomPage() {
 
   const isHost = session != null && user != null && session.host_id === user.id;
 
+  /** Host: end the discussion and open the report. */
   async function endSession() {
     setEnding(true);
     try {
@@ -122,196 +161,344 @@ export default function RoomPage() {
   const topic = socket.topic?.released ? socket.topic.topic : session.topic;
   const roster = socket.lobby?.participants ?? session.participants;
 
-  // Each candidate's most recent line, shown as a caption on their tile.
-  const lastLine = new Map<string, string>();
-  for (const line of transcript?.lines ?? []) lastLine.set(line.candidate_label, line.text);
   const hasVideo = !observing || media.remotes.length > 0;
-  const progress =
-    timer && timer.duration_seconds > 0
-      ? Math.max(0, Math.min(100, (timer.seconds_remaining / timer.duration_seconds) * 100))
-      : 0;
+  // One seat per participant; speaking comes from the control socket or LiveKit.
+  const seats: SeatInfo[] = roster.map((participant) => {
+    const speaking =
+      socket.speaking.includes(participant.candidate_label) ||
+      media.activeSpeakers.includes(participant.candidate_label);
+    const isAI = participant.display_name.endsWith("(AI)");
+    return {
+      label: participant.candidate_label,
+      name: participant.display_name.replace(/\s*\(AI\)$/, ""),
+      you: participant.candidate_label === socket.you,
+      badge: isAI ? "AI" : undefined,
+      speaking,
+      muted: participant.candidate_label === socket.you ? !media.micEnabled : undefined,
+      strikes: socket.penalties[participant.candidate_label]?.interruptions,
+      away: participant.state === "DISCONNECTED",
+      sub: participant.state === "DISCONNECTED" ? "away" : "listening",
+    };
+  });
+  for (const ai of session.ai_seats ?? []) {
+    if (media.leftSeats.includes(ai.label)) continue;
+    seats.push({
+      label: ai.label,
+      name: ai.name,
+      you: false,
+      badge: "AI",
+      speaking: caption?.label === ai.label && media.activeSpeakers.length > 0,
+      sub: "listening",
+    });
+  }
+  const names = new Map(seats.map((s) => [s.label, s.name]));
+  const nameOf = (label: string) => names.get(label) ?? label;
+
+  const lines = transcript?.lines ?? [];
+  const latest = lines[lines.length - 1];
+  const myPenalty = socket.you ? socket.penalties[socket.you]?.penalty : undefined;
 
   return (
-    <div className="stack">
-      <div className="card">
-        <div className="row row--between row--wrap">
-          <div style={{ flex: "1 1 20rem" }}>
-            <span className={`pill ${isLive ? "pill--live" : ""}`}>
-              {phase === "preparation" ? "preparation" : isLive ? "live" : phase}
-            </span>
-            <h1 style={{ marginTop: "0.5rem" }}>{topic}</h1>
-            <p className="subtitle" style={{ marginBottom: 0 }}>
-              {observing ? (
-                <>You are hosting: watching, not recorded or evaluated.</>
-              ) : (
-                <>
-                  You are candidate <strong>{socket.you ?? "—"}</strong>. Everything you say is
-                  transcribed and evaluated after the discussion ends.
-                </>
-              )}
-            </p>
-          </div>
-          <div className="row" style={{ gap: "1.2rem" }}>
-            <div style={{ textAlign: "right" }}>
-              <div className={`clock ${timer?.warning ? "clock--warn" : ""}`}>
-                {formatClock(timer?.seconds_remaining ?? 0)}
-              </div>
-              <p className="meta" style={{ margin: 0 }}>
-                {phase === "preparation" ? "until the discussion starts" : "remaining"}
-              </p>
-            </div>
+    <div className="arena">
+      <ArenaHeader
+        topic={topic}
+        phaseLabel={phase === "preparation" ? "Preparation" : isLive ? "Live" : phase}
+        live={isLive}
+        seconds={timer?.seconds_remaining ?? 0}
+        duration={timer?.duration_seconds ?? 0}
+        warn={timer?.warning}
+        right={
+          <>
+            {!observing && isLive && (myPenalty ?? 0) > 0 && (
+              <span className="arena-phase" title="Interruption penalty so far">
+                <i style={{ background: "var(--hot)" }} />
+                Interruptions: −{myPenalty}
+              </span>
+            )}
             {isHost && (
-              <button type="button" className="danger" onClick={endSession} disabled={ending}>
+              <button type="button" className="arena-btn arena-btn--danger" onClick={endSession} disabled={ending}>
                 {ending ? "Ending…" : "End discussion"}
               </button>
             )}
-          </div>
-        </div>
-        <div className={`timer-bar ${timer?.warning ? "timer-bar--warn" : ""}`}>
-          <span style={{ width: `${progress}%` }} />
-        </div>
-      </div>
+          </>
+        }
+      />
 
-      {error && <div className="alert alert--error">{error}</div>}
-      {media.error && <div className="alert alert--error">Media: {media.error}</div>}
-      {media.uploadError && (
-        <div className="alert alert--error">
-          Transcription upload failed ({media.uploadError}). The discussion is unaffected — the
-          audio is retried server-side.
-        </div>
-      )}
+      <div className="room-grid">
+        <div className="room-main">
+          <RoundTable
+            seats={seats}
+            selfVideo={!observing ? { on: media.cameraEnabled, videoRef: media.localVideoRef } : undefined}
+            centre={
+              caption ? (
+                <>
+                  <span className="caption-who">{nameOf(caption.label)}</span>
+                  <span className="caption-now" aria-live="polite">{caption.text}</span>
+                </>
+              ) : latest ? (
+                <>
+                  <span className="caption-who">{nameOf(latest.candidate_label)}</span>
+                  <span className="caption-now">{latest.text}</span>
+                </>
+              ) : (
+                <span>
+                  {observing
+                    ? "You are hosting: watching, not recorded or evaluated."
+                    : isLive
+                      ? "Nobody has spoken yet."
+                      : "The discussion opens when preparation ends."}
+                </span>
+              )
+            }
+          />
+          {media.inner && (
+            <p className="alert alert--ok" role="status">
+              Fishbowl:{" "}
+              {socket.you && media.inner.includes(socket.you)
+                ? "you are in the middle now. Speak."
+                : `listen for now. In the middle: ${media.inner.map(nameOf).join(", ")}.`}
+            </p>
+          )}
+          <Notices notices={socket.notices} nameOf={nameOf} />
+          <IdeasStrip ideas={socket.ideas} />
+          {(isLive || Object.keys(socket.floor).length > 0) && (
+            <FloorBars floor={media.floor ?? socket.floor} order={seats.map((s) => s.label)} nameOf={nameOf} />
+          )}
+          {session.fill_with_ai && !observing && isLive && <TypeOrRaise send={media.send} />}
 
-      <div className="split">
-        <div className="stack">
-          <div className="card">
-            <div className="row row--between" style={{ marginBottom: "0.9rem" }}>
-              <h2 className="card-title">Discussion</h2>
-              <span className="meta">
-                {roster.length} candidate{roster.length === 1 ? "" : "s"}
-                {socket.speaking.length > 0 && ` · ${socket.speaking.join(", ")} speaking`}
-              </span>
+          {error && <div className="alert alert--error">{error}</div>}
+          {/* A watching host publishes nothing, so a missing media server (e.g. no
+              LiveKit when running without Docker) is not their problem to see. */}
+          {media.error && !observing && <div className="alert alert--error">Media: {media.error}</div>}
+          {media.uploadError && !observing && (
+            <div className="alert alert--error">
+              Transcription upload failed ({media.uploadError}). The discussion is unaffected — the
+              audio is retried server-side.
             </div>
-            <div className="stage">
-              {roster.map((participant) => {
-                const speaking =
-                  socket.speaking.includes(participant.candidate_label) ||
-                  media.activeSpeakers.includes(participant.candidate_label);
-                const isAI = participant.display_name.endsWith("(AI)");
-                const name = participant.display_name.replace(/\s*\(AI\)$/, "");
-                const said = lastLine.get(participant.candidate_label);
-                return (
-                  <div
-                    key={participant.id}
-                    className={`tile ${speaking ? "tile--speaking" : ""} ${
-                      participant.state === "DISCONNECTED" ? "tile--away" : ""
-                    }`}
-                  >
-                    <div className="tile-head">
-                      <span className="avatar avatar--lg">{participant.candidate_label}</span>
-                      <div style={{ minWidth: 0 }}>
-                        <div className="tile-name">
-                          {name} {isAI && <span className="badge">AI</span>}
-                        </div>
-                        <div className="meta">
-                          {speaking ? (
-                            <span className="row" style={{ gap: "0.4rem", color: "var(--ok)" }}>
-                              <span className="speaking-dots" aria-hidden>
-                                <span />
-                                <span />
-                                <span />
-                              </span>
-                              speaking
-                            </span>
-                          ) : participant.state === "DISCONNECTED" ? (
-                            "away"
-                          ) : (
-                            "listening"
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="caption">
-                      {said ? `“${said}”` : isLive ? "Has not spoken yet." : "Waiting to start."}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+          )}
 
-            {hasVideo && (
+          <div id="remote-media" className="video-remote" hidden />
+
+          <div className="meet-bar">
+            {!observing && hasVideo && (
               <>
-                <div
-                  className="row row--wrap"
-                  style={{ marginTop: "1rem", alignItems: "flex-start" }}
-                >
-                  {!observing && (
-                    <div style={{ position: "relative", width: 220 }}>
-                      <video
-                        ref={media.localVideoRef}
-                        className="remote-video"
-                        autoPlay
-                        muted
-                        playsInline
-                        style={{
-                          transform: "scaleX(-1)",
-                          opacity: media.cameraEnabled ? 1 : 0.15,
-                        }}
-                      />
-                      <span
-                        className="meta"
-                        style={{
-                          position: "absolute",
-                          left: 8,
-                          bottom: 6,
-                          color: "#fff",
-                        }}
-                      >
-                        You{media.micEnabled ? "" : " · muted"}
-                      </span>
-                    </div>
-                  )}
-                  <div id="remote-media" style={{ flex: 1 }} />
-                </div>
-                {!observing && (
-                  <div className="row row--wrap" style={{ marginTop: "0.8rem" }}>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={media.toggleMic}
-                      disabled={!media.connected}
-                      aria-pressed={!media.micEnabled}
-                    >
-                      {media.micEnabled ? "🎤 Audio on" : "🔇 Audio off"}
-                    </button>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={media.toggleCamera}
-                      disabled={!media.connected}
-                      aria-pressed={!media.cameraEnabled}
-                    >
-                      {media.cameraEnabled ? "📷 Video on" : "🚫 Video off"}
-                    </button>
-                    <span className="meta">
-                      {media.connected
-                        ? `media connected · ${media.uploadedChunks} audio window${
-                            media.uploadedChunks === 1 ? "" : "s"
-                          } sent`
-                        : media.connecting
-                          ? "connecting…"
-                          : "media offline"}
-                    </span>
-                  </div>
-                )}
+                <ControlButton
+                  icon={media.micEnabled ? "mic" : "mic-off"}
+                  label={media.micEnabled ? "Mute" : "Unmute"}
+                  pressed={!media.micEnabled}
+                  disabled={!media.connected}
+                  onClick={media.toggleMic}
+                />
+                <ControlButton
+                  icon={media.cameraEnabled ? "video" : "video-off"}
+                  label={media.cameraEnabled ? "Stop video" : "Start video"}
+                  pressed={!media.cameraEnabled}
+                  disabled={!media.connected}
+                  onClick={media.toggleCamera}
+                />
               </>
             )}
+            <ControlButton
+              icon="users"
+              label="Participants"
+              pressed={tab === "people"}
+              onClick={() => setTab("people")}
+            />
+            <ControlButton
+              icon="chat"
+              label="Transcript"
+              pressed={tab === "transcript"}
+              onClick={() => setTab("transcript")}
+            />
+            <ControlButton
+              icon={voicesMuted ? "volume-off" : "volume"}
+              label="AI voices"
+              pressed={voicesMuted}
+              title="Spoken lines from AI participants"
+              onClick={() => setVoicesMuted(!voicesMuted)}
+            />
           </div>
-
-          {isLive && transcript && <TranscriptCard transcript={transcript} live />}
+          {!observing && hasVideo && (
+            <p className="arena-hint" style={{ margin: 0, textAlign: "center" }}>
+              {media.connected
+                ? `Connected. ${media.uploadedChunks} audio window${media.uploadedChunks === 1 ? "" : "s"} sent for transcription.`
+                : media.connecting
+                  ? "Connecting…"
+                  : "Media offline."}
+            </p>
+          )}
         </div>
 
-        <div className="stack">{isLive && <ObserverCard sessionId={id} />}</div>
+        <aside className="side-panel">
+          <div className="tabs" role="tablist">
+            {(
+              [
+                ["transcript", "Live transcript"],
+                ["people", "Participants"],
+                ["observer", "Observer"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={tab === key}
+                className={`tab ${tab === key ? "tab--on" : ""}`}
+                onClick={() => setTab(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="side-body" ref={feedRef}>
+            {tab === "transcript" &&
+              (lines.length === 0 ? (
+                <p className="empty">
+                  {isLive ? "Lines appear here as people speak." : "The transcript starts when the discussion does."}
+                </p>
+              ) : (
+                <ul className="feed">
+                  {lines.map((line, index) => {
+                    const speaker = seats.find((x) => x.label === line.candidate_label);
+                    return (
+                      <li key={index}>
+                        <span
+                          className="feed-avatar"
+                          style={{ "--h": hueFor(line.candidate_label) } as React.CSSProperties}
+                        >
+                          {nameOf(line.candidate_label).slice(0, 1).toUpperCase()}
+                        </span>
+                        <div>
+                          <div className="feed-meta">
+                            <strong>
+                              {nameOf(line.candidate_label)}
+                              {speaker?.you ? " (you)" : ""}
+                            </strong>
+                            <time>{line.timestamp}</time>
+                          </div>
+                          <p>{line.text}</p>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ))}
+
+            {tab === "people" && (
+              <ul className="people">
+                {seats.map((seat) => (
+                  <li key={seat.label} className={seat.away ? "person--away" : ""}>
+                    <span
+                      className="feed-avatar"
+                      style={{ "--h": hueFor(seat.label) } as React.CSSProperties}
+                    >
+                      {seat.name.slice(0, 1).toUpperCase()}
+                    </span>
+                    <span className="person-name">
+                      {seat.name}
+                      {seat.you && " (you)"}
+                      {seat.badge && <span className="badge">{seat.badge}</span>}
+                    </span>
+                    <span className={`chip ${seat.speaking ? "chip--ok" : seat.away ? "chip--away" : "chip--info"}`}>
+                      {seat.speaking ? "Speaking" : seat.away ? "Away" : "Listening"}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {tab === "observer" && <ObserverCard sessionId={id} />}
+          </div>
+
+          <label className="notes">
+            <span className="meta">Your notes (only on this device)</span>
+            <textarea
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Jot down points to build on…"
+              rows={3}
+            />
+          </label>
+        </aside>
       </div>
     </div>
   );
+}
+
+/** A round icon button with a label, used for the call controls. */
+function ControlButton({
+  icon,
+  label,
+  pressed,
+  disabled,
+  title,
+  onClick,
+}: {
+  icon: IconName;
+  label: string;
+  pressed?: boolean;
+  disabled?: boolean;
+  title?: string;
+  onClick: () => void;
+}) {
+  const warn = icon === "mic" || icon === "mic-off" || icon === "video" || icon === "video-off";
+  return <MeetButton warn={warn} icon={icon} label={label} on={pressed} disabled={disabled} title={title} onClick={onClick} />;
+}
+
+/** Private notes for this discussion, kept in the browser and never sent anywhere. */
+function TypeOrRaise({
+  send,
+}: {
+  send: (message: { type: "HAND" } | { type: "TYPED"; text: string }) => Promise<void>;
+}) {
+  const [text, setText] = useState("");
+  return (
+    <form
+      className="row row--wrap"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!text.trim()) return;
+        void send({ type: "TYPED", text });
+        setText("");
+      }}
+    >
+      <button type="button" className="secondary" onClick={() => void send({ type: "HAND" })}>
+        Raise hand
+      </button>
+      <input
+        aria-label="Type your point"
+        placeholder="Or type your point…"
+        maxLength={600}
+        style={{ flex: 1, minWidth: "12rem" }}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+      />
+      <button type="submit" className="secondary">
+        Send
+      </button>
+    </form>
+  );
+}
+
+function useNotes(sessionId: string): [string, (value: string) => void] {
+  const key = `gd-notes-${sessionId}`;
+  const [value, setValue] = useState("");
+  useEffect(() => {
+    try {
+      setValue(window.localStorage.getItem(key) ?? "");
+    } catch {
+      // Storage can be unavailable; notes then last only while the page is open.
+    }
+  }, [key]);
+  /** Save the new note text in state and localStorage. */
+  const update = (next: string) => {
+    setValue(next);
+    try {
+      window.localStorage.setItem(key, next);
+    } catch {
+      // Ignored for the same reason.
+    }
+  };
+  return [value, update];
 }

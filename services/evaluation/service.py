@@ -1,5 +1,38 @@
 """Evaluation pipeline (FR-20 – FR-30, design §18–§21, §31, §33).
 
+Purpose:     The orchestrator of a whole evaluation. It creates the durable job
+             when a session ends, then (in a worker) loads the transcript,
+             metrics and Observer state, runs the agents, stores verdicts and
+             scores, builds reports, notifies users and tells the platform.
+Why needed:  Every other evaluation module does one narrow thing (agents, the
+             aggregator, reports, the queue). This is the one place that wires
+             them together in the right order, walks the evaluation state
+             machine, and keeps a retried job from producing duplicate or
+             contradictory results (design §39).
+Contains:
+  - `ENGINE_LANGGRAPH`, `ENGINE_NATIVE`  the two interchangeable engines.
+  - `OrchestrationOutcome`   what either engine returns, so `run_job` is
+                             engine-agnostic.
+  - `eval_topic`             the topic as evaluators see it (adds practice-mode context).
+  - `_orchestrate`           run the workflow on the configured engine.
+  - `_provenance`            tool calls + critic notes saved with each verdict.
+  - `_set_job_state`         move a job through the legal state transitions.
+  - `to_contract`            job row -> the `evaluation_job` contract on the queue.
+  - `request_evaluation`     create + enqueue a job (cheap, idempotent).
+  - `run_job`                execute one job end to end (the main function).
+  - `_platform_subjects`, `_increment_sessions_completed`  post-completion bookkeeping.
+  - `fail_job`               mark a job failed (session stays retryable).
+  - `run_for_session`        run a session's job inline (admin endpoint, tests).
+  - `outputs_to_contracts`   stored verdicts -> contract objects (re-derive a score).
+  - `latest_state`           the Observer's most recent rolling state.
+Used by:     evaluation/router.py, evaluation/worker.py and several tests
+             (test_evaluation_pipeline.py, test_notifications.py,
+             test_session_lifecycle.py).
+Depends on:  nearly every evaluation module (graph, supervisor, aggregator,
+             report, synthesis, group_synthesis, queue, repository, models), plus
+             metrics, observer, speech, session, notifications, realtime,
+             auth and ai_platform for inputs and side effects.
+
 Two entry points:
 
 * `request_evaluation` — called when a session ends. Creates the durable job row
@@ -17,11 +50,16 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession  # database session
 
-from services.common.config import settings
-from services.common.contracts import (
+from services.ai_platform import skill_graph as platform_skill_graph  # send results to M04
+from services.ai_platform.bridge import platform_subject  # map a GD account to a platform student
+from services.auth import repository as auth_repo  # load participants' user accounts
+from services.coaching import service as coaching
+from services.common.config import settings  # engine, versions, penalty settings
+from services.common.contracts import (  # validated data shapes
     EvaluationArtifacts,
     EvaluationOutput,
     EvaluationVersions,
@@ -31,20 +69,36 @@ from services.common.contracts import (
 from services.common.contracts import (
     EvaluationJob as EvaluationJobContract,
 )
-from services.common.errors import ConflictError, NotFoundError
-from services.common.events import Event, publish
-from services.evaluation import queue
-from services.evaluation import repository as repo
-from services.evaluation.agents.definitions import select_agents
-from services.evaluation.aggregator import aggregate_session, normalise_weights
-from services.evaluation.graph import run_graph
-from services.evaluation.models import AgentOutput, CandidateScore, EvaluationJob, Report
-from services.evaluation.report import build_candidate_report, build_group_report
+from services.common.errors import ConflictError, NotFoundError  # 409 / 404
+from services.common.events import Event, publish  # announce evaluation.* events
+from services.common.storage import get_object_store
+from services.common.timeutil import utcnow  # delete raw audio after evaluation
+from services.evaluation import (
+    contribution_graph,
+    queue,  # enqueue jobs for the worker
+    skills,
+)
+from services.evaluation import repository as repo  # job/score/report data access
+from services.evaluation.agents.definitions import select_agents  # agents for the GD type
+from services.evaluation.aggregator import aggregate_session, normalise_weights  # fixed formula
+from services.evaluation.graph import run_graph  # LangGraph engine
+from services.evaluation.group_synthesis import synthesise_group  # group-level narrative
+from services.evaluation.models import AgentOutput, CandidateScore, EvaluationJob, Report  # tables
+from services.evaluation.progress import progress  # change vs earlier sessions
+from services.evaluation.report import (  # assemble report objects
+    build_candidate_report,
+    build_group_report,
+    entry_moments,
+)
 from services.evaluation.supervisor import run as run_supervisor
 from services.evaluation.synthesis import synthesise
+from services.evaluation.tools import TurnRecord
+from services.llm import QuotaExhausted, allowance_back_in
 from services.metrics import service as metrics_service
+from services.metrics.discourse import build_discourse_graph
 from services.notifications.models import NotificationKind
 from services.notifications.service import notify
+from services.observability.recorder import chain
 from services.observer import service as observer_service
 from services.realtime.hub import hub
 from services.realtime.protocol import ServerEvent, server_frame
@@ -57,7 +111,9 @@ from services.session.state import (
     transition_evaluation,
     transition_session,
 )
-from services.speech.service import get_transcript
+from services.speech import repository as speech_repo  # audio chunk rows
+from services.speech import second_pass
+from services.speech.service import get_transcript  # the raw transcript
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +142,23 @@ class OrchestrationOutcome:
     syntheses: dict
 
 
+def eval_topic(gd: GDSession) -> str:
+    """The topic as the evaluators see it.
+
+    A practice session has one candidate and non-scored AI personas; saying so
+    keeps Leadership/Collaboration from penalising the lack of human peers.
+    """
+    # Group sessions: the topic is used unchanged.
+    if gd.mode != "solo":
+        return gd.topic
+    # Practice sessions: append a note so evaluators know the other voices are AI.
+    names = ", ".join(p["name"] for p in gd.personas)
+    return (
+        f"{gd.topic}\n[Practice session: candidate A debated AI personas ({names}), who are "
+        "not scored. Judge collaboration and leadership by how A engaged with them.]"
+    )
+
+
 async def _orchestrate(
     gd: GDSession,
     labels: list[str],
@@ -96,12 +169,16 @@ async def _orchestrate(
     *,
     attempt: int = 1,
     evaluation_version: int = 1,
+    turns: list | None = None,
+    interruptions: dict[str, list[float]] | None = None,
 ) -> OrchestrationOutcome:
     """Run the evaluation workflow on the configured engine."""
+    topic = eval_topic(gd)
+    # Default engine: the LangGraph state graph.
     if settings.evaluation_engine.lower() == ENGINE_LANGGRAPH:
         final = await run_graph(
             session_id=str(gd.id),
-            topic=gd.topic,
+            topic=topic,
             gd_type=gd.gd_type,
             duration_seconds=gd.duration_seconds,
             candidates=labels,
@@ -111,7 +188,10 @@ async def _orchestrate(
             weights=weights,
             attempt=attempt,
             evaluation_version=evaluation_version,
+            turns=turns,
+            interruptions=interruptions,
         )
+        # Normalise the graph's final state into the shared outcome shape.
         return OrchestrationOutcome(
             outputs_by_candidate=final.get("outputs_by_candidate", {}),
             runs=final.get("runs", []),
@@ -124,7 +204,7 @@ async def _orchestrate(
     # `native`: the same stages driven directly by asyncio.
     result = await run_supervisor(
         session_id=str(gd.id),
-        topic=gd.topic,
+        topic=topic,
         gd_type=gd.gd_type,
         duration_seconds=gd.duration_seconds,
         candidates=labels,
@@ -132,7 +212,9 @@ async def _orchestrate(
         metrics=metrics,
         state=state,
     )
-    scores = aggregate_session(result.outputs_by_candidate, weights)
+    # Same deterministic aggregator as the graph path, so both engines score identically.
+    scores = aggregate_session(result.outputs_by_candidate, weights, interruptions)
+    # Write each candidate's narrative concurrently, paired back to its label.
     syntheses = dict(
         zip(
             scores,
@@ -143,7 +225,8 @@ async def _orchestrate(
                         result.outputs_by_candidate.get(label, []),
                         score.weights or weights,
                         metrics.per_candidate[label],
-                        gd.topic,
+                        topic,
+                        segments,
                     )
                     for label, score in scores.items()
                 )
@@ -161,9 +244,18 @@ async def _orchestrate(
     )
 
 
+def _provenance(runs: list, output) -> dict:
+    """Tool calls the specialist made and what the critic said about its verdict."""
+    # Find the run that produced this exact output object, to read its audit trail.
+    run = next((r for r in runs if r.output is output), None)
+    return {"tool_calls": run.tool_calls, "critic": run.critic} if run else {}
+
+
 async def _set_job_state(
     session: AsyncSession, job: EvaluationJob, target: EvaluationState
 ) -> EvaluationJob:
+    """Move a job to `target` through the evaluation transition table."""
+    # `transition_evaluation` raises on an illegal move, so states can't skip around.
     job.state = str(transition_evaluation(EvaluationState(job.state), target))
     await session.flush()
     return job
@@ -191,6 +283,7 @@ def to_contract(job: EvaluationJob, topic: str, candidates: list[str]) -> Evalua
             agent_version=job.agent_version,
         ),
     )
+    # Fail early if the message wouldn't satisfy the published contract.
     validate_contract(contract)
     return contract
 
@@ -204,6 +297,7 @@ async def request_evaluation(
     an LLM or queue problem — the job row is durable regardless of whether the
     enqueue succeeds.
     """
+    # A session still in progress can't be evaluated.
     if SessionState(gd.state) not in {
         SessionState.ENDED,
         SessionState.EVALUATING,
@@ -212,12 +306,14 @@ async def request_evaluation(
     }:
         raise ConflictError("a session must end before it can be evaluated")
 
+    # Reuse the existing job unless a new version was asked for (or it failed).
     if not force_new_version:
         existing = await repo.latest_job(session, gd.id)
         if existing is not None and EvaluationState(existing.state) not in {EvaluationState.FAILED}:
             # Idempotent: asking twice returns the same job (design §39).
             return existing
 
+    # New job: freeze the rubric (normalised) and the version triple so the run is reproducible.
     version = await repo.next_version(session, gd.id)
     participants = await session_repo.list_active_participants(session, gd.id)
     weights = normalise_weights(gd.rubric_weights)
@@ -237,10 +333,12 @@ async def request_evaluation(
         ),
     )
 
+    # The session itself moves ENDED -> EVALUATING now that a job exists.
     if SessionState(gd.state) is SessionState.ENDED:
         gd.state = str(transition_session(SessionState.ENDED, SessionState.EVALUATING))
         await session.flush()
 
+    # Hand the job to the queue; the durable row above is the safety net if this is lost.
     contract = to_contract(job, gd.topic, [p.candidate_label for p in participants])
     await queue.enqueue(contract)
     return job
@@ -257,51 +355,96 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     if gd is None:
         raise NotFoundError("session not found for evaluation job")
 
+    # Start (or restart) the attempt: count it, clear the last error, enter PREPARING.
     job.attempts += 1
+    job.claimed_at = utcnow()
     job.error = None
+    # A previously failed job must pass through QUEUED to stay within the transition table.
     if EvaluationState(job.state) is EvaluationState.FAILED:
         await _set_job_state(session, job, EvaluationState.QUEUED)
     await _set_job_state(session, job, EvaluationState.PREPARING)
     job.started_at = job.started_at or gd.ended_at
     # A retry must not blend old and new agent verdicts (design §39).
     await repo.clear_agent_outputs(session, job.id)
+    # No write transaction may stay open across model calls: on SQLite it locks
+    # out every other writer for as long as the evaluation runs, which on a
+    # rate-limited free tier is minutes. So the job's progress is committed at
+    # each step that precedes a model call — which also lets a student see the
+    # job as preparing or running instead of a 404.
+    await session.commit()
 
     # 1. Finalise the inputs (design §18): transcript, rolling state, metrics.
+    # First let the Observer finish any audio chunks it hadn't processed yet.
     await observer_service.process_pending_chunks(session, gd, up_to_end=True)
+    seated = await session_repo.list_active_participants(session, gd.id)
+    hint = "Group discussion. " + gd.topic + ". " + ", ".join(p.display_name for p in seated)
+    await second_pass.run(session, gd.id, hint[:800])
     segments = await get_transcript(session, gd.id)
     metrics = await metrics_service.build_metrics(session, gd.id)
     state = await observer_service.current_state(session, gd.id)
+    # Who took part: labels (A, B, ...), display names, and linked user accounts.
     participants = await session_repo.list_active_participants(session, gd.id)
     labels = [p.candidate_label for p in participants]
     names = {p.candidate_label: p.display_name for p in participants}
+    # Who said each line, by name — the AI personas too, for the entry moments.
+    speaker_names = {
+        **{p["label"]: p["name"] for p in (gd.personas or []) if "label" in p},
+        **names,
+    }
     user_ids = {p.candidate_label: p.user_id for p in participants}
 
+    # Nothing to score if nobody took part.
     if not labels:
         raise ConflictError("session has no participants to evaluate")
+
+    # Tracked turns feed the evidence tools and the interruption penalty; both
+    # modes write them the same way.
+    tracked_turns = await session_repo.list_turns(session, gd.id)
+    interruptions = await session_service.interruption_times(session, gd.id)
 
     # 2. Orchestration (design §20, §21): plan, dispatch, collect, resolve,
     #    aggregate, synthesise. LangGraph runs this as a state graph; the
     #    `native` engine is the same stages driven by plain asyncio.
     await _set_job_state(session, job, EvaluationState.RUNNING)
-    outcome = await _orchestrate(
-        gd,
-        labels,
-        segments,
-        metrics,
-        state,
-        job.rubric,
-        attempt=job.attempts,
-        evaluation_version=job.evaluation_version,
-    )
+    await session.commit()
+    # Every model call from here to the group report is tagged with the session and run.
+    run_tag = f"eval v{job.evaluation_version} a{job.attempts}"
+    async with chain(
+        f"evaluation {run_tag}", purpose="evaluation", session_id=str(gd.id), run=run_tag
+    ):
+        outcome = await _orchestrate(
+            gd,
+            labels,
+            segments,
+            metrics,
+            state,
+            job.rubric,
+            attempt=job.attempts,
+            evaluation_version=job.evaluation_version,
+            turns=[
+                TurnRecord(
+                    t.candidate_label, t.start, t.end, t.interrupted_label, t.reply_to_label
+                )
+                for t in tracked_turns
+            ],
+            interruptions=interruptions,
+        )
 
+    # Some agents failed: record that the job is degraded but continue with the rest.
     if outcome.failures:
         await _set_job_state(session, job, EvaluationState.WAITING_FOR_AGENT)
+    # If every agent failed there is nothing to aggregate; raise so the worker retries.
     if not any(outcome.outputs_by_candidate.values()):
+        # Every agent failed because the model allowance is spent: say so, and when
+        # it is back, so the worker can run this job again then (not a bug report).
+        if (back_in := allowance_back_in()) is not None:
+            raise QuotaExhausted(back_in)
         raise RuntimeError(
             f"every evaluator agent failed ({len(outcome.failures)} calls); "
             "job cannot aggregate"
         )
 
+    # Persist each validated agent verdict exactly as produced (the evidence trail).
     for label, outputs in outcome.outputs_by_candidate.items():
         for output in outputs:
             agent_name = next(
@@ -319,6 +462,7 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
                     strengths=output.strengths,
                     weaknesses=output.weaknesses,
                     evidence=[e.model_dump() for e in output.evidence],
+                    provenance=_provenance(outcome.runs, output),
                 ),
             )
 
@@ -326,6 +470,7 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     #    a node that calls the same aggregator — no model runs in it.
     await _set_job_state(session, job, EvaluationState.AGGREGATING)
     scores = outcome.scores
+    # Store each candidate's final score with the weights and metrics behind it.
     for label, score in scores.items():
         await repo.add_score(
             session,
@@ -338,9 +483,19 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
                 weights=score.weights,
                 confidence=score.confidence,
                 needs_human_review=score.needs_human_review,
-                metrics=metrics.per_candidate[label].model_dump()
-                if label in metrics.per_candidate
-                else {},
+                metrics={
+                    **(
+                        metrics.per_candidate[label].model_dump()
+                        if label in metrics.per_candidate
+                        else {}
+                    ),
+                    "interruption_penalty": score.penalty,
+                    "interruption_times": score.interruption_times,
+                    # An evaluator that did not return a result leaves a dimension out; history keeps such a
+                    # score out of the average (it is built from fewer dimensions than the rubric asks for).
+                    "missing_dimensions": score.missing_dimensions,
+                    "review_reasons": score.review_reasons,
+                },
             ),
         )
 
@@ -351,7 +506,10 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     # computed score through tools and writes the narrative; it cannot change a
     # number (claude.md invariant 5).
     syntheses = outcome.syntheses
+    async with chain("contribution graph", purpose="evaluation", session_id=str(gd.id)):
+        contributions = await contribution_graph.build(segments, set(metrics.per_candidate))
 
+    # One report per candidate: scores + evidence + feedback + narrative + entry moments.
     for label, score in scores.items():
         report = build_candidate_report(
             candidate_label=label,
@@ -360,7 +518,29 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
             outputs=outcome.outputs_by_candidate.get(label, []),
             metrics=metrics.per_candidate[label],
             synthesis=syntheses[label].to_dict() if label in syntheses else {},
+            moments=entry_moments(segments, label, names.get(label, label), speaker_names),
+            segments=segments,
         )
+        # Past scores only coach: shown beside the report, never fed to an evaluator.
+        if user_ids.get(label):
+            past = await repo.list_scores_for_user(session, user_ids[label])
+            report.progress = progress(
+                score.dimensions, [p.dimensions for p in past if p.job_id != job.id]
+            )
+        report.skills = skills.compute(
+            label,
+            contributions,
+            metrics.per_candidate[label],
+            report.entry_moments,
+            seats=len(metrics.per_candidate),
+            names=[n for other, n in speaker_names.items() if other != label],
+            duration_seconds=float(gd.duration_seconds),
+        )
+        report.versions = _versions(job)
+        if user_ids.get(label):
+            report.coaching = await coaching.after_report(
+                session, gd, user_ids[label], report.skills, report.entry_moments
+            )
         await repo.add_report(
             session,
             Report(
@@ -372,8 +552,22 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
             ),
         )
 
+    # Then the group-level report (candidate_label=None marks it as the group's).
     group = build_group_report(str(gd.id), gd.topic, scores, metrics, state)
     body = group.to_dict()
+    body["discourse_graph"] = build_discourse_graph(segments, set(metrics.per_candidate))
+    # Who each label is, AI panelists included, so the domination index and the
+    # discourse graph can name people rather than show "P2".
+    body["names"] = speaker_names
+    body["contribution_graph"] = contributions
+    body["versions"] = _versions(job)
+    # The group report agent writes the narrative; every figure in `body` stays computed.
+    async with chain(
+        "group report", purpose="group_report", session_id=str(gd.id), run=run_tag
+    ):
+        narrative = await synthesise_group(gd.topic, scores, names, metrics, state, syntheses)
+    if narrative:
+        body["narrative"] = narrative
     if outcome.conflicts:
         # Surfaced rather than resolved — a human reviewer needs to see it.
         body["agent_conflicts"] = outcome.conflicts
@@ -385,13 +579,18 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     )
 
     # 5. Finish.
+    # Mark the job and the session COMPLETED and bump each user's completed count.
     await _set_job_state(session, job, EvaluationState.COMPLETED)
     job.completed_at = gd.ended_at
+    job.claimed_at = None
     if SessionState(gd.state) is SessionState.EVALUATING:
         gd.state = str(transition_session(SessionState.EVALUATING, SessionState.COMPLETED))
     await session.flush()
     await _increment_sessions_completed(session, list(user_ids.values()))
+    if settings.delete_audio_after_evaluation:
+        await purge_audio(session, gd.id)
 
+    # Tell the rest of the system: event bus, in-app notifications, then the live room.
     await publish(
         Event.EVALUATION_COMPLETED,
         str(gd.id),
@@ -436,13 +635,64 @@ async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
             "engine": settings.evaluation_engine,
         },
     )
+    # The platform's skill graph (M04) hears about it: after a commit, so no
+    # write transaction is held across the calls, and never at the report's cost.
+    if settings.platform_bridge:
+        subjects = await _platform_subjects(session, user_ids)
+        await session.commit()
+        await platform_skill_graph.send_results(str(gd.id), scores, segments, subjects)
     return job
+
+
+def _versions(job: EvaluationJob) -> dict:
+    """What produced this report, so a disputed score can be reproduced (NFR-26)."""
+    return {
+        "evaluation": job.evaluation_version,
+        "rubric": job.rubric_version,
+        "prompt": job.prompt_version,
+        "agent": job.agent_version,
+        "judge_model": settings.llm_model if settings.llm_provider != "stub" else "stub",
+        "second_judge_model": settings.second_judge_model or None,
+        "verified": settings.evaluation_verifier,
+    }
+
+
+async def purge_audio(session: AsyncSession, session_id: uuid.UUID) -> None:
+    """Delete a finished session's raw audio (files and rows); best effort.
+
+    The transcript already holds what was said, so the recording is no longer
+    needed. A storage hiccup must never fail a completed evaluation.
+    """
+    store = get_object_store()
+    for chunk in await speech_repo.list_audio_chunks(session, session_id):
+        try:
+            await store.delete(chunk.storage_key)
+        except Exception:
+            logger.warning("audio delete failed", extra={"key": chunk.storage_key}, exc_info=True)
+            continue
+        await session.delete(chunk)
+    await session.flush()
+
+
+async def _platform_subjects(
+    session: AsyncSession, user_ids: dict[str, uuid.UUID | None]
+) -> dict[str, str]:
+    """Candidate label -> platform subject, for candidates who came from the platform."""
+    subjects: dict[str, str] = {}
+    for label, user_id in user_ids.items():
+        user = await auth_repo.get_user_by_id(session, user_id) if user_id else None
+        # Only accounts created through the platform bridge map to a platform subject.
+        subject = platform_subject(user.email) if user else None
+        if subject:
+            subjects[label] = subject
+    return subjects
 
 
 async def _increment_sessions_completed(session: AsyncSession, user_ids: list) -> None:
     """FR-02: the profile's session count is derived from completed evaluations."""
     from services.auth import repository as auth_repo
 
+    # De-duplicated, skipping candidates with no linked account.
     for user_id in {u for u in user_ids if u is not None}:
         profile = await auth_repo.get_profile(session, user_id)
         if profile is not None:
@@ -450,9 +700,17 @@ async def _increment_sessions_completed(session: AsyncSession, user_ids: list) -
     await session.flush()
 
 
-async def fail_job(session: AsyncSession, job: EvaluationJob, error: str) -> EvaluationJob:
-    """Mark a job failed. The session stays EVALUATING so it can be retried."""
+async def fail_job(
+    session: AsyncSession, job: EvaluationJob, error: str, *, retry_after: datetime | None = None
+) -> EvaluationJob:
+    """Mark a job failed. The session stays EVALUATING so it can be retried.
+
+    `retry_after`: the job failed only for want of model allowance, and the
+    worker runs it again from then (`worker.sweep`).
+    """
     job.error = error[:2000]
+    job.retry_after = retry_after
+    job.claimed_at = None
     job.state = str(transition_evaluation(EvaluationState(job.state), EvaluationState.FAILED))
     await session.flush()
     logger.error(
@@ -469,12 +727,14 @@ async def run_for_session(session: AsyncSession, session_id: uuid.UUID) -> Evalu
     pipeline to run without a Redis-backed worker.
     """
     gd = await session_service.require_session(session, session_id)
+    # Create the job on demand if the session doesn't have one yet.
     job = await repo.latest_job(session, session_id)
     if job is None:
         job = await request_evaluation(session, gd)
     try:
         return await run_job(session, job)
     except Exception as exc:
+        # Record the failure on the job, then re-raise so the caller sees it.
         await fail_job(session, job, str(exc))
         raise
 
@@ -482,6 +742,7 @@ async def run_for_session(session: AsyncSession, session_id: uuid.UUID) -> Evalu
 def outputs_to_contracts(rows: list[AgentOutput]) -> dict[str, list[EvaluationOutput]]:
     """Stored agent outputs → contract objects, for re-deriving a score."""
     grouped: dict[str, list[EvaluationOutput]] = {}
+    # Rebuild contract objects from DB rows and group them by candidate.
     for row in rows:
         grouped.setdefault(row.candidate_label, []).append(
             EvaluationOutput(
@@ -498,4 +759,5 @@ def outputs_to_contracts(rows: list[AgentOutput]) -> dict[str, list[EvaluationOu
 
 
 async def latest_state(session: AsyncSession, session_id: uuid.UUID) -> RollingState:
+    """The Observer's most recent rolling state for the session."""
     return await observer_service.current_state(session, session_id)

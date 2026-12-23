@@ -1,0 +1,92 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    env:
+      PLATFORM_CORE_TOKEN: ${{ secrets.PLATFORM_CORE_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/requirements*.txt
+      - name: Allow the private platform package
+        if: env.PLATFORM_CORE_TOKEN != ''
+        run: git config --global url."https://x-access-token:${PLATFORM_CORE_TOKEN}@github.com/".insteadOf "https://github.com/"
+      - run: pip install -r services/requirements-dev.txt -r services/requirements-llm.txt pytest-timeout
+      - run: ruff check --select F,E9,I services scripts
+      - run: pytest -q --timeout=60
+      - name: Migrations apply and match the models
+        env:
+          DATABASE_URL: sqlite+aiosqlite:///ci.db
+        run: |
+          alembic upgrade head
+          alembic check
+      - name: Panel worker dependencies resolve and import
+        run: |
+          python -m venv /tmp/panel
+          /tmp/panel/bin/pip install -q -r services/requirements-panel.txt anthropic==0.42.0
+          /tmp/panel/bin/python -c "import services.panel_worker.__main__, services.synthetic"
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run build
+
+  secrets-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No secrets in the repository
+        run: docker run --rm -v "$PWD:/src" aquasec/trivy:latest fs --scanners secret --exit-code 1 /src
+      - name: Known vulnerabilities and risky settings (report only)
+        run: docker run --rm -v "$PWD:/src" aquasec/trivy:latest fs --scanners vuln,misconfig --severity HIGH,CRITICAL /src
+
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Validate
+        run: |
+          for stack in infra/terraform infra/terraform/bootstrap; do
+            terraform -chdir=$stack init -backend=false -input=false
+            terraform -chdir=$stack validate
+          done
+
+  images:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: [api, panel, web]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/docker/${{ matrix.image }}.Dockerfile
+          push: false
+          build-args: NEXT_PUBLIC_API_URL=https://api.example.com
+          secrets: github_token=${{ secrets.PLATFORM_CORE_TOKEN }}

@@ -21,13 +21,14 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { uploadAudio } from "./api";
-import type { MediaToken } from "./types";
+import { uploadAudio } from "./api";  // upload each recorded window
+import type { MediaToken } from "./types";  // LiveKit credentials shape
 
 // Matches the server's processing window (CHUNK_SECONDS in chunking.py) so an
 // uploaded chunk lines up with the window the Observer will read.
 const RECORD_WINDOW_MS = 45_000;
 
+/** Another participant in the room, as shown in the video grid. */
 export interface RemoteParticipant {
   identity: string;
   name: string;
@@ -36,6 +37,7 @@ export interface RemoteParticipant {
   videoEnabled: boolean;
 }
 
+/** Connection, device and upload status exposed by the hook. */
 export interface MediaState {
   connected: boolean;
   connecting: boolean;
@@ -46,8 +48,14 @@ export interface MediaState {
   activeSpeakers: string[];
   uploadedChunks: number;
   uploadError: string | null;
+  /** From the panel worker, in rooms with AI seats. */
+  caption: { label: string; text: string } | null;
+  inner: string[] | null;
+  leftSeats: string[];
+  floor: Record<string, number> | null;
 }
 
+/** Join the LiveKit room and record the local microphone in windows for transcription. */
 export function useMediaRoom(
   sessionId: string | null,
   credentials: MediaToken | null,
@@ -64,6 +72,10 @@ export function useMediaRoom(
     activeSpeakers: [],
     uploadedChunks: 0,
     uploadError: null,
+    caption: null,
+    inner: null,
+    leftSeats: [],
+    floor: null,
   });
 
   const roomRef = useRef<import("livekit-client").Room | null>(null);
@@ -76,6 +88,7 @@ export function useMediaRoom(
   const sequenceRef = useRef(0);
   const attachedRef = useRef(new Map<string, HTMLMediaElement>());
 
+  /** Move already-attached remote audio/video elements into the given container. */
   const attachRemoteMedia = useCallback((container: HTMLElement | null) => {
     if (!container) return;
     for (const [, element] of attachedRef.current) {
@@ -98,6 +111,7 @@ export function useMediaRoom(
       const room = new Room({ adaptiveStream: true, dynacast: true });
       roomRef.current = room;
 
+      /** Refresh the remote-participant list from LiveKit's current state. */
       const syncRemotes = () => {
         if (cancelled) return;
         setState((prev) => ({
@@ -115,9 +129,11 @@ export function useMediaRoom(
       room
         .on(RoomEvent.ParticipantConnected, syncRemotes)
         .on(RoomEvent.ParticipantDisconnected, (participant) => {
-          const element = attachedRef.current.get(participant.identity);
-          element?.remove();
-          attachedRef.current.delete(participant.identity);
+          for (const [key, element] of attachedRef.current) {
+            if (!key.startsWith(`${participant.identity}:`)) continue;
+            element.remove();
+            attachedRef.current.delete(key);
+          }
           syncRemotes();
         })
         .on(RoomEvent.TrackMuted, syncRemotes)
@@ -134,17 +150,18 @@ export function useMediaRoom(
           if (track.kind === Track.Kind.Audio || track.kind === Track.Kind.Video) {
             const element = track.attach();
             element.setAttribute("data-identity", participant.identity);
+            if (participant.isAgent) element.setAttribute("data-agent", "true");
             if (track.kind === Track.Kind.Video) {
               element.classList.add("remote-video");
             }
-            attachedRef.current.set(`${participant.identity}:${track.kind}`, element);
+            attachedRef.current.set(`${participant.identity}:${track.sid}`, element);
             document.getElementById("remote-media")?.appendChild(element);
           }
           syncRemotes();
         })
         .on(RoomEvent.TrackUnsubscribed, (track, _publication, participant) => {
           track.detach().forEach((element) => element.remove());
-          attachedRef.current.delete(`${participant.identity}:${track.kind}`);
+          attachedRef.current.delete(`${participant.identity}:${track.sid}`);
           syncRemotes();
         })
         .on(RoomEvent.LocalTrackPublished, (publication) => {
@@ -153,6 +170,19 @@ export function useMediaRoom(
           if (publication.track?.kind === Track.Kind.Video && localVideoRef.current) {
             publication.track.attach(localVideoRef.current);
           }
+        })
+        .on(RoomEvent.DataReceived, (payload, participant) => {
+          // Only the panel worker sends room messages; ignore anything a person sends.
+          if (cancelled || !participant?.isAgent) return;
+          const message = JSON.parse(new TextDecoder().decode(payload));
+          setState((prev) => {
+            if (message.type === "CAPTION") return { ...prev, caption: message };
+            if (message.type === "FLOOR") return { ...prev, floor: message.floor };
+            if (message.type === "FISHBOWL") return { ...prev, inner: message.inner };
+            if (message.type === "SEAT_LEFT")
+              return { ...prev, leftSeats: [...prev.leftSeats, message.label] };
+            return prev;
+          });
         })
         .on(RoomEvent.Disconnected, () => {
           if (!cancelled) setState((prev) => ({ ...prev, connected: false }));
@@ -202,6 +232,7 @@ export function useMediaRoom(
     let stopped = false;
     let windowTimer: ReturnType<typeof setTimeout> | undefined;
 
+    /** Open the microphone and start recording consecutive windows. */
     const start = async () => {
       try {
         stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -220,6 +251,7 @@ export function useMediaRoom(
       // Respect a mute made before the discussion clock started.
       stream.getAudioTracks().forEach((track) => (track.enabled = micOnRef.current));
 
+      /** Upload one finished window; failures are reported but never fatal. */
       const upload = async (event: BlobEvent) => {
         if (!event.data.size || options.startedAt === null) return;
         const sequence = sequenceRef.current++;
@@ -272,6 +304,7 @@ export function useMediaRoom(
     };
   }, [sessionId, options.startedAt, publish]);
 
+  /** Mute/unmute the microphone in the room and in the recording tap. */
   const toggleMic = useCallback(async () => {
     const room = roomRef.current;
     if (!room) return;
@@ -283,6 +316,7 @@ export function useMediaRoom(
     setState((prev) => ({ ...prev, micEnabled: next }));
   }, []);
 
+  /** Turn the camera on or off. */
   const toggleCamera = useCallback(async () => {
     const room = roomRef.current;
     if (!room) return;
@@ -291,9 +325,16 @@ export function useMediaRoom(
     setState((prev) => ({ ...prev, cameraEnabled: next }));
   }, []);
 
-  return { ...state, toggleMic, toggleCamera, attachRemoteMedia, localVideoRef };
+  /** A raised hand or a typed point, for the panel worker. */
+  const send = useCallback(async (message: { type: "HAND" } | { type: "TYPED"; text: string }) => {
+    const data = new TextEncoder().encode(JSON.stringify(message));
+    await roomRef.current?.localParticipant.publishData(data, { reliable: true });
+  }, []);
+
+  return { ...state, send, toggleMic, toggleCamera, attachRemoteMedia, localVideoRef };
 }
 
+/** The first audio container/codec this browser's MediaRecorder supports. */
 function pickMimeType(): string {
   const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"];
   for (const type of candidates) {

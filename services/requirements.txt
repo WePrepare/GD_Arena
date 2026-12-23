@@ -9,11 +9,23 @@ greenlet==3.1.1
 asyncpg==0.30.0
 alembic==1.14.0
 redis==5.2.1
-PyJWT==2.10.1
+PyJWT==2.15.1
 bcrypt==4.2.1
 python-multipart==0.0.20
 prometheus-fastapi-instrumentator==7.0.2
 jsonschema==4.23.0
+httpx==0.28.1
 
 # Agentic workflow orchestration (design §20, §21).
 langgraph==0.2.60
+
+# Free neural voices for TTS_PROVIDER=edge (practice personas). Pure Python.
+edge-tts==7.3.1
+
+# The AI Interviewer platform (M14): its identity contract and service headers.
+# sqlmodel is pinned because ai-core's own range would lift pydantic past 2.10.
+ai-core @ git+https://github.com/WePrepare/Platform_Core@v0.38.0#subdirectory=python
+sqlmodel==0.0.22
+
+# AWS: S3, SQS and Polly (used only when configured).
+boto3==1.44.22

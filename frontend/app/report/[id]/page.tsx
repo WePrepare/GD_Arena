@@ -9,15 +9,19 @@
  * UI has no way to render a bare score.
  */
 
-import Link from "next/link";
+import Link from "next/link";  // client-side navigation link
 import { useParams, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";  // state, effects and stable callbacks
 
-import { ApiError, evaluation, sessions } from "@/lib/api";
+import { CoachingCard } from "./coaching";
+import { Icon } from "@/app/icons";  // icon set
+import { AnimatedBar, ScoreRing, Skeleton } from "@/app/motion";
+import { ApiError, evaluation, momentReplay, sessions } from "@/lib/api";
 import { TranscriptCard } from "@/app/transcript-card";
 import { useAuth } from "@/lib/auth-context";
 import type {
   CandidateReportBody,
+  EntryMoment,
   SynthesisBody,
   EvaluationStatus,
   GDSession,
@@ -27,6 +31,7 @@ import type {
   TranscriptOut,
 } from "@/lib/types";
 
+/** Evaluation states meaning the report is not ready yet (the page keeps polling). */
 const PENDING_STATES = new Set([
   "QUEUED",
   "PREPARING",
@@ -36,6 +41,7 @@ const PENDING_STATES = new Set([
   "REPORT_GENERATING",
 ]);
 
+/** Display names for the scoring dimensions. */
 const DIMENSION_LABELS: Record<string, string> = {
   content: "Content",
   communication: "Communication",
@@ -45,6 +51,10 @@ const DIMENSION_LABELS: Record<string, string> = {
   behavior: "Behaviour",
 };
 
+/**
+ * The results screen: progress while evaluating, then the candidate report; hosts also see scores
+ * and the group summary.
+ */
 export default function ReportPage() {
   const { id } = useParams<{ id: string }>();
   // The host's score table links here with ?candidate=B to open that report.
@@ -61,6 +71,7 @@ export default function ReportPage() {
 
   const isHost = session != null && user != null && session.host_id === user.id;
 
+  /** Load the session, evaluation status, report(s), scores and transcript (some may 404 while pending). */
   const load = useCallback(async () => {
     try {
       const loaded = await sessions.get(id);
@@ -89,64 +100,77 @@ export default function ReportPage() {
     void load();
   }, [load]);
 
-  // Evaluation is asynchronous by design, so the page polls until it lands.
-  useEffect(() => {
-    if (!status || !PENDING_STATES.has(status.state)) return;
-    const timer = setInterval(() => void load(), 3000);
-    return () => clearInterval(timer);
-  }, [status, load]);
-
-  if (!session) return <p className="empty">{error ?? "Loading…"}</p>;
-
   const pending = status != null && PENDING_STATES.has(status.state);
+  // Before the first report lands the evaluation is either running or about to.
+  const waiting =
+    session != null &&
+    !report &&
+    (pending || (!status && ["ENDED", "EVALUATING"].includes(session.state)));
+
+  // Evaluation is asynchronous by design, so the page polls until it lands —
+  // including before the job exists: opened straight from "Finish", the first
+  // status call can 404, and polling only on a pending status left the page
+  // saying "updates by itself" while it never asked again (19 Oct, Day 4 walk).
+  // A report held up by the model allowance runs again by itself; the page keeps
+  // asking, less often, so it lands here without a reload.
+  const retrying = status?.state === "FAILED" && Boolean(status.retry_after);
+  useEffect(() => {
+    if (!pending && !waiting && !retrying) return;
+    const timer = setInterval(() => void load(), retrying ? 30000 : 3000);
+    return () => clearInterval(timer);
+  }, [pending, waiting, retrying, load]);
+
+  if (!session) return error ? <p className="empty">{error}</p> : <Skeleton rows={3} tall />;
 
   return (
-    <div className="stack">
-      <div className="card">
-        <h1>{session.topic}</h1>
-        <p className="subtitle" style={{ marginBottom: 0 }}>
-          {session.gd_type.replace("_", " ")} · {session.difficulty} · {session.participants.length}{" "}
-          participants · {Math.round(session.duration_seconds / 60)} minutes
-        </p>
-        <p className="print-only meta" style={{ margin: "0.3rem 0 0" }}>
-          GD Platform · candidate evaluation report · generated {new Date().toLocaleString()}
-        </p>
-      </div>
+    <div className="stack" style={{ gap: "1.25rem" }}>
+      <header className="page-head page-head--back">
+        <Link href={isHost ? "/" : "/history"} className="back" aria-label="Back">
+          <Icon name="arrow-left" />
+        </Link>
+        <div style={{ minWidth: 0 }}>
+          <h1>{waiting ? "Discussion complete" : isHost ? "Results" : "Your feedback"}</h1>
+          <p>
+            {session.topic}
+            <span className="print-only"> · WePrepare · generated {new Date().toLocaleString()}</span>
+          </p>
+        </div>
+      </header>
 
       {error && <div className="alert alert--error">{error}</div>}
 
-      {status && (
+      {status?.state === "FAILED" && (
         <div className="no-print">
           <EvaluationProgress status={status} />
         </div>
       )}
 
+      {waiting && <Completing status={status} session={session} />}
+
       {isHost && scores && scores.length > 0 && (
         <div className="no-print">
-        <Leaderboard
-          scores={scores}
-          sessionId={id}
-          participants={session.participants}
-          selected={candidate}
-        />
+          <ParticipantsTable
+            scores={scores}
+            sessionId={id}
+            participants={session.participants}
+            selected={candidate}
+          />
         </div>
       )}
 
       <div id="candidate-report">
         {report ? (
-          <CandidateReportCard body={report.body} session={session} />
-        ) : pending ? (
-          <div className="card">
-            <p className="empty">
-              Reports are being generated. This runs after the discussion, so nothing here depended
-              on it while anyone was talking.
-            </p>
-          </div>
-        ) : isHost ? (
+          <CandidateReportCard
+            body={report.body}
+            session={session}
+            status={status}
+            transcript={transcript}
+          />
+        ) : waiting ? null : isHost ? (
           scores &&
           scores.length > 0 && (
             <div className="card">
-              <p className="empty">Pick a candidate above to open their full report.</p>
+              <p className="empty">Pick a participant above to open their full report.</p>
             </div>
           )
         ) : (
@@ -156,6 +180,8 @@ export default function ReportPage() {
         )}
       </div>
 
+      {report && !candidate && <CoachingCard sessionId={id} body={report.body} />}
+
       <div className="no-print stack">
         {isHost && group && <GroupReportCard body={group.body} />}
         {transcript && <TranscriptCard transcript={transcript} />}
@@ -164,9 +190,82 @@ export default function ReportPage() {
   );
 }
 
+/** Shown while the evaluation runs: where it is, and what the session was. */
+function Completing({ status, session }: { status: EvaluationStatus | null; session: GDSession }) {
+  const state = status?.state ?? "QUEUED";
+  const step = state === "REPORT_GENERATING" ? 2 : ["RUNNING", "WAITING_FOR_AGENT", "AGGREGATING"].includes(state) ? 1 : 0;
+  const labels = ["Analysing discussion", "Evaluating participants", "Generating reports"];
+  const humans = session.participants.filter((p) => !p.display_name.endsWith("(AI)")).length;
+  const bots = session.participants.length - humans;
+  return (
+    <div className="complete-grid">
+      <section className="card complete-card">
+        <span className="complete-badge" aria-hidden>
+          <Icon name="check" size={34} />
+        </span>
+        <h2>Discussion completed</h2>
+        <p className="meta">
+          We are analysing the discussion and generating detailed feedback for each participant.
+        </p>
+        <ol className="progress-steps">
+          {labels.map((label, i) => (
+            <li key={label} className={i < step ? "done" : i === step ? "now" : ""}>
+              <span className="progress-dot">{i < step ? <Icon name="check" size={12} /> : null}</span>
+              {label}
+            </li>
+          ))}
+        </ol>
+        <div className="progress-track" aria-hidden>
+          <span style={{ width: `${[18, 55, 88][step]}%` }} />
+        </div>
+        <p className="meta">This may take a few minutes. This page updates by itself.</p>
+      </section>
+
+      <section className="card">
+        <h2 className="section-title">Session details</h2>
+        <ul className="detail-list">
+          <li>
+            <Icon name="chat" size={18} />
+            <span>
+              <small>Topic</small>
+              {session.topic}
+            </span>
+          </li>
+          <li>
+            <Icon name="clock" size={18} />
+            <span>
+              <small>Duration</small>
+              {Math.round(session.duration_seconds / 60)} minutes
+            </span>
+          </li>
+          <li>
+            <Icon name="users" size={18} />
+            <span>
+              <small>Participants</small>
+              {humans > 0 && `${humans} ${humans === 1 ? "person" : "people"}`}
+              {humans > 0 && bots > 0 && " and "}
+              {bots > 0 && `${bots} AI`}
+            </span>
+          </li>
+          <li>
+            <Icon name="calendar" size={18} />
+            <span>
+              <small>Date</small>
+              {new Date(session.created_at ?? Date.now()).toLocaleString()}
+            </span>
+          </li>
+        </ul>
+      </section>
+    </div>
+  );
+}
+
+/** Evaluation status card with the agents used and the rubric/prompt/agent versions. */
 function EvaluationProgress({ status }: { status: EvaluationStatus }) {
   const done = status.state === "COMPLETED";
-  const failed = status.state === "FAILED";
+  // Held up by the model allowance, not broken: it runs again by itself.
+  const waiting = status.state === "FAILED" && Boolean(status.retry_after);
+  const failed = status.state === "FAILED" && !waiting;
   return (
     <div className="card">
       <div className="row row--between row--wrap">
@@ -177,9 +276,14 @@ function EvaluationProgress({ status }: { status: EvaluationStatus }) {
           </p>
         </div>
         <span className={`pill ${done ? "pill--live" : failed ? "pill--warn" : ""}`}>
-          {status.state.replace(/_/g, " ").toLowerCase()}
+          {waiting ? "waiting" : status.state.replace(/_/g, " ").toLowerCase()}
         </span>
       </div>
+      {waiting && status.error && (
+        <p className="meta" style={{ marginTop: "0.8rem" }}>
+          {status.error}
+        </p>
+      )}
       {failed && status.error && (
         <div className="alert alert--error" style={{ marginTop: "0.8rem" }}>
           {status.error}
@@ -194,6 +298,15 @@ function EvaluationProgress({ status }: { status: EvaluationStatus }) {
   );
 }
 
+/** Turn a 0-100 score into a word (Excellent / Good / Fair / Needs work). */
+function ratingWord(score: number): string {
+  if (score >= 80) return "Excellent";
+  if (score >= 65) return "Good";
+  if (score >= 50) return "Fair";
+  return "Needs work";
+}
+
+/** Open the browser's print dialog so the report can be saved as a PDF. */
 function downloadPdf(name: string) {
   // The browser's own "Save as PDF" — the print stylesheet in globals.css lays
   // the report out for paper. The title becomes the suggested file name.
@@ -203,44 +316,64 @@ function downloadPdf(name: string) {
   document.title = previous;
 }
 
+/** The tabs of a candidate report. */
+type ReportTab = "summary" | "analysis" | "timeline" | "suggestions";
+
+/** Tab keys with their labels, in display order. */
+const REPORT_TABS: [ReportTab, string][] = [
+  ["summary", "Summary"],
+  ["analysis", "Detailed analysis"],
+  ["timeline", "Speaking timeline"],
+  ["suggestions", "Suggestions"],
+];
+
+/** One candidate's full report with tabs for summary, analysis, timeline and suggestions. */
 function CandidateReportCard({
   body,
   session,
+  status,
+  transcript,
 }: {
   body: CandidateReportBody;
   session: GDSession;
+  status: EvaluationStatus | null;
+  transcript: TranscriptOut | null;
 }) {
+  const [tab, setTab] = useState<ReportTab>("summary");
   const isAI = body.display_name.endsWith("(AI)");
   const name = body.display_name.replace(/\s*\(AI\)$/, "");
+  const synthesis = readSynthesis(body.synthesis);
   return (
     <div className="card report-card">
       <div className="report-head">
-        <div
-          className={`score-ring ${scoreClass(body.overall_score)}`}
-          style={{ "--p": Math.min(100, body.overall_score) } as React.CSSProperties}
-          aria-label={`Overall ${Math.round(body.overall_score)} out of 100`}
-        >
-          <span>
-            <strong>{Math.round(body.overall_score)}</strong>
-            <small>/ 100</small>
-          </span>
-        </div>
         <div style={{ flex: 1, minWidth: "14rem" }}>
-          <span className="eyebrow">Candidate {body.candidate_label}</span>
-          <h2 style={{ fontSize: "1.5rem", margin: "0.5rem 0 0.2rem" }}>
+          <h2 style={{ fontSize: "1.4rem", margin: "0 0 0.2rem" }}>
             {name} {isAI && <span className="badge">AI</span>}
           </h2>
           <p className="meta" style={{ margin: 0 }}>
-            {session.topic} · {session.gd_type.replace("_", " ")} GD ·{" "}
+            Candidate {body.candidate_label} · {session.gd_type.replace("_", " ")} GD ·{" "}
             {Math.round(session.duration_seconds / 60)} min
           </p>
         </div>
         <button type="button" className="secondary no-print" onClick={() => downloadPdf(name)}>
-          ⬇ Download PDF
+          <Icon name="download" size={16} /> Download PDF
         </button>
       </div>
 
-      <SynthesisPanel synthesis={body.synthesis} />
+      <div className="tabs tabs--page no-print" role="tablist">
+        {REPORT_TABS.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            className={`tab ${tab === key ? "tab--on" : ""}`}
+            onClick={() => setTab(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
 
       {body.needs_human_review && (
         <div className="alert alert--error" style={{ marginTop: "1rem" }}>
@@ -248,11 +381,288 @@ function CandidateReportCard({
         </div>
       )}
 
+      <div key={tab} className="tab-panel">
+        {tab === "summary" && (
+          <SummaryTab body={body} synthesis={synthesis} sessionId={session.id} canReplay={session.mode === "solo"} />
+        )}
+        {tab === "analysis" && (
+          <AnalysisTab body={body} session={session} synthesis={synthesis} status={status} />
+        )}
+        {tab === "timeline" && (
+          <TimelineTab body={body} session={session} transcript={transcript} />
+        )}
+        {tab === "suggestions" && <SuggestionsTab body={body} synthesis={synthesis} />}
+      </div>
+    </div>
+  );
+}
+
+function MissedEntries({
+  body,
+  sessionId,
+  canReplay,
+}: {
+  body: CandidateReportBody;
+  sessionId: string;
+  canReplay: boolean;
+}) {
+  const [busy, setBusy] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const missed = (body.entry_moments ?? []).filter((m) => m.missed);
+  if (missed.length === 0) return null;
+
+  async function play(moment: EntryMoment) {
+    setBusy(moment.seconds);
+    setError(null);
+    try {
+      const replay = await momentReplay(sessionId, moment.seconds);
+      if (replay.kind === "audio") {
+        await new Audio(replay.url).play();
+      } else if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.speak(new SpeechSynthesisUtterance(replay.text));
+      }
+    } catch {
+      setError("Could not play that moment.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className="narrative">
+      <h3 className="report-section">Openings you let pass</h3>
+      <ul>
+        {missed.map((m) => (
+          <li key={m.seconds}>
+            At {m.timestamp}, {m.speaker}: &ldquo;{m.quote}&rdquo;{" "}
+            {canReplay && (
+              <button
+                type="button"
+                className="arena-btn"
+                disabled={busy !== null}
+                onClick={() => play(m)}
+              >
+                {busy === m.seconds ? "Playing…" : "Play"}
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {error && <p className="meta">{error}</p>}
+    </section>
+  );
+}
+
+/** Overall score, headline summary, strengths and the measured numbers. */
+function SummaryTab({
+  body,
+  synthesis,
+  sessionId,
+  canReplay,
+}: {
+  body: CandidateReportBody;
+  synthesis: Partial<SynthesisBody> | null;
+  sessionId: string;
+  canReplay: boolean;
+}) {
+  return (
+    <>
+      <div className="report-top">
+        <div className="report-ring">
+          <ScoreRing score={body.overall_score} toneClass={scoreClass(body.overall_score)} />
+          <strong className={`rating ${scoreClass(body.overall_score)}`}>
+            {ratingWord(body.overall_score)}
+          </strong>
+          <span className="meta">Overall score</span>
+        </div>
+
+        <div className="report-bars">
+          <h3 className="report-section" style={{ marginTop: 0 }}>
+            Performance across skills
+          </h3>
+          {body.dimensions.map((d) => (
+            <div key={d.dimension} className="score-row">
+              <span>{DIMENSION_LABELS[d.dimension] ?? d.dimension}</span>
+              <AnimatedBar value={d.score_100} tone={scoreTone(d.score_100)} />
+              <strong>{Math.round(d.score_100)}</strong>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="insight-grid">
+        <div className="insight insight--good">
+          <h3>
+            <Icon name="check-circle" size={18} /> Strengths
+          </h3>
+          {body.strengths.length > 0 ? (
+            <ul>
+              {body.strengths.slice(0, 5).map((item, index) => (
+                <li key={index}>{item}</li>
+              ))}
+            </ul>
+          ) : (
+            <p className="meta">No standout strengths were recorded.</p>
+          )}
+        </div>
+        <div className="insight insight--bad">
+          <h3>
+            <Icon name="target" size={18} /> Areas to improve
+          </h3>
+          {body.weaknesses.length > 0 ? (
+            <ul>
+              {body.weaknesses.slice(0, 5).map((item, index) => (
+                <li key={index}>{item}</li>
+              ))}
+            </ul>
+          ) : (
+            <p className="meta">No weaknesses were recorded.</p>
+          )}
+        </div>
+      </div>
+
+      <MissedEntries body={body} sessionId={sessionId} canReplay={canReplay} />
+
+      {synthesis?.summary && (
+        <section className="narrative">
+          <h3 className="report-section">Detailed feedback</h3>
+          <p>{synthesis.summary}</p>
+          {synthesis.pattern && <p className="meta">{synthesis.pattern}</p>}
+          {(synthesis.strengths?.length ?? 0) > 0 && (
+            <>
+              <h4>What to keep doing</h4>
+              <ul className="keep-list">
+                {synthesis.strengths!.map((item, i) => (
+                  <li key={i}>
+                    <strong>{item.point}.</strong> {item.why_it_helped}
+                    <div className="meta">{item.evidence}</div>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {synthesis.caveat && (
+            <p className="meta" style={{ fontStyle: "italic" }}>
+              Note for review: {synthesis.caveat}
+            </p>
+          )}
+        </section>
+      )}
+    </>
+  );
+}
+
+/** Improvement suggestions and focus areas from the synthesis. */
+function SuggestionsTab({
+  body,
+  synthesis,
+}: {
+  body: CandidateReportBody;
+  synthesis: Partial<SynthesisBody> | null;
+}) {
+  const areas = synthesis?.focus_areas ?? [];
+  if (areas.length === 0) {
+    return (
+      <section className="narrative">
+        {synthesis?.priority_improvement ? (
+          <>
+            <h3 className="report-section">Work on this first</h3>
+            <p>{synthesis.priority_improvement}</p>
+          </>
+        ) : body.weaknesses.length > 0 ? (
+          <>
+            <h3 className="report-section">What to work on</h3>
+            <ul className="keep-list">
+              {body.weaknesses.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          </>
+        ) : (
+          <p className="empty">No suggestions were recorded for this report.</p>
+        )}
+      </section>
+    );
+  }
+  return (
+    <section className="suggestions">
+      {areas.map((item, i) => (
+        <article key={i} className="suggestion">
+          <header>
+            <span className="step-no">{i + 1}</span>
+            <h3>{item.area}</h3>
+            {i === 0 && <span className="chip chip--info">Start here</span>}
+          </header>
+          <dl>
+            <dt>What happened</dt>
+            <dd>{item.what_happened}</dd>
+            {item.why_it_matters && (
+              <>
+                <dt>Why it matters</dt>
+                <dd>{item.why_it_matters}</dd>
+              </>
+            )}
+            <dt>What to do</dt>
+            <dd>{item.what_to_do}</dd>
+          </dl>
+          {item.try_saying && (
+            <p className="try-saying">
+              <Icon name="chat" size={16} />
+              <span>
+                <small>Try saying</small>
+                {item.try_saying}
+              </span>
+            </p>
+          )}
+          {item.practice && (
+            <p className="try-saying try-saying--practice">
+              <Icon name="lightbulb" size={16} />
+              <span>
+                <small>Practice</small>
+                {item.practice}
+              </span>
+            </p>
+          )}
+        </article>
+      ))}
+    </section>
+  );
+}
+
+/** Per-dimension breakdown with evidence, the score equation and tool audit. */
+function AnalysisTab({
+  body,
+  session,
+  synthesis,
+  status,
+}: {
+  body: CandidateReportBody;
+  session: GDSession;
+  synthesis: Partial<SynthesisBody> | null;
+  status: EvaluationStatus | null;
+}) {
+  return (
+    <>
+      {(synthesis?.dimension_notes?.length ?? 0) > 0 && (
+        <section className="narrative">
+          <h3 className="report-section">What each score means</h3>
+          <dl className="score-notes">
+            {synthesis!.dimension_notes!.map((item, i) => (
+              <div key={i}>
+                <dt>{item.dimension}</dt>
+                <dd className="meta">{item.what_it_measures}</dd>
+                <dd>{item.how_you_did}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      )}
+
       <ScoreBreakdown body={body} session={session} />
 
-      <MetricsGrid metrics={body.metrics} />
+      <ContributionMeasures measures={body.spec_dimensions} />
 
-      <h3 className="report-section">Why each score — the evaluators&rsquo; reasoning</h3>
+      <h3 className="report-section">Why each score: the evaluators&rsquo; reasoning</h3>
       <div className="dimension-grid">
         {body.dimensions.map((dimension) => (
           <div key={dimension.dimension} className="dimension-card">
@@ -299,8 +709,103 @@ function CandidateReportCard({
           </div>
         ))}
       </div>
-    </div>
+
+      {(synthesis?.tool_calls?.length ?? 0) > 0 && (
+        <details className="meta" style={{ marginTop: "1rem" }}>
+          <summary style={{ cursor: "pointer" }}>
+            How the written feedback was checked ({synthesis!.tool_calls!.length} scoring{" "}
+            {synthesis!.tool_calls!.length === 1 ? "lookup" : "lookups"})
+          </summary>
+          <p style={{ margin: "0.4rem 0 0" }}>
+            The narrative was written by a model that could <em>read</em> the score through a tool
+            but could not change it. Every number it quotes came from the deterministic
+            aggregator.
+          </p>
+        </details>
+      )}
+
+      {status && (
+        <p className="footnote">
+          Evaluation {status.state.replace(/_/g, " ").toLowerCase()}. Rubric v{status.rubric_version}
+          , prompts v{status.prompt_version}, agents v{status.agent_version}. These are recorded so
+          any score can be traced back to the configuration that produced it.
+        </p>
+      )}
+    </>
   );
+}
+
+/** Who spoke when, with this candidate's lines highlighted. */
+function TimelineTab({
+  body,
+  session,
+  transcript,
+}: {
+  body: CandidateReportBody;
+  session: GDSession;
+  transcript: TranscriptOut | null;
+}) {
+  const total = Math.max(1, session.duration_seconds);
+  const toSeconds = (stamp: string) => {
+    const [m, sec] = stamp.split(":").map(Number);
+    return (m || 0) * 60 + (sec || 0);
+  };
+  const mine = (transcript?.lines ?? []).filter((l) => l.candidate_label === body.candidate_label);
+  const cuts = body.interruption_times ?? [];
+  return (
+    <>
+      <MetricsGrid metrics={body.metrics} />
+      <h3 className="report-section">When {body.display_name.replace(/\s*\(AI\)$/, "")} spoke</h3>
+      <div className="timeline" role="img" aria-label="Speaking timeline">
+        <div className="timeline-track" />
+        {mine.map((line, i) => (
+          <span
+            key={i}
+            className="timeline-dot"
+            style={{ left: `${Math.min(99, (toSeconds(line.timestamp) / total) * 100)}%` }}
+            title={`${line.timestamp} ${line.text}`}
+          />
+        ))}
+        {cuts.map((t, i) => (
+          <span
+            key={`c${i}`}
+            className="timeline-dot timeline-dot--cut"
+            style={{ left: `${Math.min(99, (t / total) * 100)}%` }}
+            title={`Interruption at ${formatTime(t)}`}
+          />
+        ))}
+        <div className="timeline-scale">
+          <span>00:00</span>
+          <span>{formatTime(total / 2)}</span>
+          <span>{formatTime(total)}</span>
+        </div>
+      </div>
+      <p className="meta">
+        Blue marks are contributions; red marks are interruptions.
+      </p>
+      {mine.length === 0 ? (
+        <p className="empty">No transcript lines were captured for this candidate.</p>
+      ) : (
+        <ul className="feed feed--plain">
+          {mine.map((line, i) => (
+            <li key={i}>
+              <time>{line.timestamp}</time>
+              <p>{line.text}</p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+/** Read the optional synthesis (it may be missing or partial) into a safe shape. */
+function readSynthesis(raw: CandidateReportBody["synthesis"]): Partial<SynthesisBody> | null {
+  // Optional three ways: the synthesis agent may have failed, and reports stored
+  // before it existed have no `synthesis` key at all.
+  if (!raw || typeof raw !== "object") return null;
+  const s = raw as Partial<SynthesisBody>;
+  return s.summary || s.focus_areas?.length || s.priority_improvement ? s : null;
 }
 
 /**
@@ -330,6 +835,17 @@ function ScoreBreakdown({ body, session }: { body: CandidateReportBody; session:
           </span>
         ))}
         ) = <strong>{total.toFixed(1)}</strong>
+        {(body.penalty ?? 0) > 0 && (
+          <>
+            <br />
+            Interruption penalty = −<strong>{body.penalty}</strong> (
+            {body.interruption_times?.length ?? 0} interruption
+            {(body.interruption_times?.length ?? 0) === 1 ? "" : "s"} at{" "}
+            {(body.interruption_times ?? []).map((t) => formatTime(t)).join(", ")})
+            <br />
+            Final = <strong>{body.overall_score.toFixed(1)}</strong>
+          </>
+        )}
       </div>
       <table className="breakdown">
         <thead>
@@ -399,67 +915,13 @@ function ScoreBreakdown({ body, session }: { body: CandidateReportBody; session:
   );
 }
 
-function SynthesisPanel({ synthesis }: { synthesis: CandidateReportBody["synthesis"] }) {
-  // The narrative is optional three ways: the synthesis agent may have failed,
-  // and reports stored before this field existed have no `synthesis` key at
-  // all. Check for the object before reaching into it — `in` throws on
-  // undefined, and a report from last week is exactly the case that hits it.
-  if (!synthesis || typeof synthesis !== "object") return null;
-  const s = synthesis as Partial<SynthesisBody>;
-  if (!s.summary) return null;
-
-  return (
-    <div
-      style={{
-        borderLeft: "3px solid var(--accent)",
-        paddingLeft: "1rem",
-        margin: "1.25rem 0 0",
-      }}
-    >
-      <p style={{ margin: "0 0 0.6rem", fontSize: "1rem" }}>{s.summary}</p>
-      {s.pattern && (
-        <p className="meta" style={{ margin: "0 0 0.6rem" }}>
-          {s.pattern}
-        </p>
-      )}
-      {s.priority_improvement && (
-        <p style={{ margin: "0 0 0.4rem", fontSize: "0.92rem" }}>
-          <strong>Work on this first:</strong> {s.priority_improvement}
-        </p>
-      )}
-      {s.caveat && (
-        <p className="meta" style={{ margin: "0 0 0.4rem", fontStyle: "italic" }}>
-          Note for review: {s.caveat}
-        </p>
-      )}
-      {(s.tool_calls?.length ?? 0) > 0 && (
-        <details className="meta" style={{ marginTop: "0.5rem" }}>
-          <summary style={{ cursor: "pointer" }}>
-            How this was checked ({s.tool_calls!.length} scoring{" "}
-            {s.tool_calls!.length === 1 ? "lookup" : "lookups"})
-          </summary>
-          <p style={{ margin: "0.4rem 0 0" }}>
-            The narrative above was written by a model that could <em>read</em> the score through a
-            tool but could not change it. Every number it quotes came from the deterministic
-            aggregator.
-          </p>
-          <ul className="evidence">
-            {s.tool_calls!.map((call, index) => (
-              <li key={index}>
-                <code>{call.tool}</code>
-                {Object.keys(call.arguments).length > 0 &&
-                  ` (${Object.entries(call.arguments)
-                    .map(([k, v]) => `${k}=${String(v)}`)
-                    .join(", ")})`}
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
-    </div>
-  );
+/** Format seconds as mm:ss. */
+function formatTime(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
 
+/** The measured numbers (speaking time, turns, interruptions, ...) as tiles. */
 function MetricsGrid({ metrics }: { metrics: CandidateReportBody["metrics"] }) {
   const items: [string, string][] = [
     ["Speaking time", `${Math.round(metrics.speaking_seconds)}s`],
@@ -489,6 +951,108 @@ function MetricsGrid({ metrics }: { metrics: CandidateReportBody["metrics"] }) {
   );
 }
 
+/** FR-14.15's six measures, in the order a discussion runs, named for a student. */
+const MEASURES: [string, string][] = [
+  ["entry_skill", "Taking openings"],
+  ["novelty", "New points"],
+  ["uptake", "Building on others"],
+  ["listening", "Listening"],
+  ["floor_dynamics", "Sharing the floor"],
+  ["closure", "Summing up"],
+];
+
+/**
+ * The six contribution measures, counted from the transcript (FR-14.15). Each shows
+ * what it was counted from, because these are proxies a student should be able to
+ * check and question, and none of them moves the overall score.
+ */
+function ContributionMeasures({ measures }: { measures?: CandidateReportBody["spec_dimensions"] }) {
+  if (!measures || Object.keys(measures).length === 0) return null;
+  return (
+    <section className="narrative">
+      <h3 className="report-section">How you took part</h3>
+      <p className="meta" style={{ margin: "0 0 0.6rem" }}>
+        Counted from the transcript, not judged by a model. Each says what it was counted from.
+        They do not change your overall score.
+      </p>
+      <div className="dimension-grid">
+        {MEASURES.filter(([key]) => measures[key]).map(([key, label]) => {
+          const { score, basis } = measures[key];
+          return (
+            <div key={key} className="dimension-card">
+              <div className="row row--between">
+                <strong>{label}</strong>
+                {score == null ? (
+                  <span className="meta">not measured</span>
+                ) : (
+                  <span className={`dimension-score ${scoreClass(score * 10)}`}>
+                    {score.toFixed(1)}
+                    <small>/10</small>
+                  </span>
+                )}
+              </div>
+              {score != null && (
+                <AnimatedBar value={score * 10} tone={scoreTone(score * 10)} />
+              )}
+              <p className="meta" style={{ margin: "0.4rem 0 0" }}>
+                {basis}
+              </p>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+const DOMINATION_WORDS: Record<string, string> = {
+  leading: "holds the floor and builds on others",
+  bulldozing: "holds the floor by cutting in or talking past others",
+  balanced: "a fair share",
+};
+const EDGE_WORDS: [string, string][] = [
+  ["answer", "answers"],
+  ["challenge", "challenges"],
+  ["support", "supports"],
+  ["extend", "follow-ons"],
+  ["new", "new threads"],
+];
+
+/** FR-14.16 and FR-14.14 for the host: who led, who bulldozed, how points connected. */
+function FloorAndFlow({ body }: { body: GroupReportBody }) {
+  const domination = Object.entries(body.domination ?? {}).sort(
+    (a, b) => b[1].floor_share - a[1].floor_share,
+  );
+  const counts = body.discourse_graph?.counts;
+  if (domination.length === 0 && !counts) return null;
+  const nameOf = (label: string) => body.names?.[label] ?? label;
+  return (
+    <>
+      <dt>Floor and flow</dt>
+      <dd>
+        {domination.length > 0 && (
+          <ul style={{ margin: "0.2rem 0 0.6rem", paddingLeft: "1.2rem" }}>
+            {domination.map(([label, d]) => (
+              <li key={label}>
+                <strong>{nameOf(label)}</strong>: {Math.round(d.floor_share * 100)}% of the floor —{" "}
+                {DOMINATION_WORDS[d.kind] ?? d.kind}
+              </li>
+            ))}
+          </ul>
+        )}
+        {counts && (
+          <p className="meta" style={{ margin: "0 0 0.9rem" }}>
+            How contributions connected:{" "}
+            {EDGE_WORDS.map(([key, word]) => `${counts[key] ?? 0} ${word}`).join(" · ")}. Read from
+            the wording of each line, so a guide rather than a verdict.
+          </p>
+        )}
+      </dd>
+    </>
+  );
+}
+
+/** Host-only summary of the whole discussion. */
 function GroupReportCard({ body }: { body: GroupReportBody }) {
   return (
     <div className="card">
@@ -525,6 +1089,8 @@ function GroupReportCard({ body }: { body: GroupReportBody }) {
         </>
       )}
 
+      <FloorAndFlow body={body} />
+
       <dt>Turning point</dt>
       <dd>{body.turning_point}</dd>
 
@@ -550,15 +1116,18 @@ function GroupReportCard({ body }: { body: GroupReportBody }) {
   );
 }
 
+/** Colour band for a 0-100 score. */
 function scoreTone(score100: number): "good" | "mid" | "low" {
   return score100 >= 70 ? "good" : score100 >= 50 ? "mid" : "low";
 }
 
+/** CSS class for a score's colour band. */
 function scoreClass(score100: number): string {
   return `score--${scoreTone(score100)}`;
 }
 
-function Leaderboard({
+/** Host-only ranked table of every participant's score, linking to each report. */
+function ParticipantsTable({
   scores,
   sessionId,
   participants,
@@ -570,68 +1139,79 @@ function Leaderboard({
   selected: string | null;
 }) {
   const names = new Map(participants.map((p) => [p.candidate_label, p.display_name]));
-  const ranked = [...scores].sort((a, b) => b.overall - a.overall);
+  // Seat order, never best-first, and no "highest score" mark (AC-14.4, the spec's
+  // Trap 6): anyone can host a room of friends, and a sorted table with a trophy
+  // is a leaderboard with the quiet student at the bottom.
+  const seated = [...scores].sort((a, b) => a.candidate_label.localeCompare(b.candidate_label));
+  const dims = Array.from(new Set(seated.flatMap((s) => Object.keys(s.dimensions))));
   return (
     <div className="card">
-      <div className="row row--between" style={{ marginBottom: "0.6rem" }}>
-        <h2 className="card-title">Results</h2>
-        <span className="meta">Click a candidate for their full report</span>
+      <div className="row row--between" style={{ marginBottom: "0.8rem" }}>
+        <h2 className="section-title" style={{ margin: 0 }}>
+          All participants
+        </h2>
+        <span className="meta">Select a participant to open their report</span>
       </div>
-      {ranked.map((score, index) => {
-        const display = names.get(score.candidate_label) ?? `Candidate ${score.candidate_label}`;
-        const isAI = display.endsWith("(AI)");
-        return (
-          <Link
-            key={score.candidate_label}
-            href={`/report/${sessionId}?candidate=${score.candidate_label}#candidate-report`}
-            className={`leader ${selected === score.candidate_label ? "leader--selected" : ""}`}
-            scroll={false}
-          >
-            <span className="rank">{index === 0 ? "🏆" : `#${index + 1}`}</span>
-            <div className="row" style={{ minWidth: 0 }}>
-              <span className="avatar">{score.candidate_label}</span>
-              <div style={{ minWidth: 0 }}>
-                <div className="tile-name">
-                  {display.replace(/\s*\(AI\)$/, "")} {isAI && <span className="badge">AI</span>}
-                </div>
-                <div className="meta">
-                  {(score.confidence * 100).toFixed(0)}% confidence
-                  {score.needs_human_review && " · review"}
-                </div>
-              </div>
-            </div>
-            <div className="leader-bars">
-              <div className={`bar bar--lg bar--${scoreTone(score.overall)}`}>
-                <span style={{ width: `${Math.min(100, score.overall)}%` }} />
-              </div>
-              <div className="mini-dims">
-                {Object.entries(score.dimensions).map(([dimension, value]) => (
-                  <div
-                    key={dimension}
-                    title={`${DIMENSION_LABELS[dimension] ?? dimension}: ${value}/10`}
-                  >
-                    <div className="meta">{DIMENSION_LABELS[dimension] ?? dimension}</div>
-                    <div className={`bar bar--${scoreTone(value * 10)}`}>
-                      <span style={{ width: `${Math.min(100, value * 10)}%` }} />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-            <span
-              className={`${scoreClass(score.overall)}`}
-              style={{
-                fontSize: "1.5rem",
-                fontWeight: 650,
-                textAlign: "right",
-              }}
-            >
-              {Math.round(score.overall)}
-            </span>
-            <span className="leader-link meta">Details →</span>
-          </Link>
-        );
-      })}
+      <div className="table-wrap">
+        <table className="results-table">
+          <thead>
+            <tr>
+              <th>Participant</th>
+              <th>Overall</th>
+              {dims.map((d) => (
+                <th key={d}>{DIMENSION_LABELS[d] ?? d}</th>
+              ))}
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {seated.map((score) => {
+              const display = names.get(score.candidate_label) ?? `Candidate ${score.candidate_label}`;
+              const isAI = display.endsWith("(AI)");
+              return (
+                <tr
+                  key={score.candidate_label}
+                  className={selected === score.candidate_label ? "row--selected" : ""}
+                >
+                  <td>
+                    <Link
+                      href={`/report/${sessionId}?candidate=${score.candidate_label}#candidate-report`}
+                      scroll={false}
+                      className="who"
+                    >
+                      <span className="avatar">{score.candidate_label}</span>
+                      <span>
+                        {display.replace(/\s*\(AI\)$/, "")}
+                        {isAI && <span className="badge">AI</span>}
+                        {score.needs_human_review && <small className="meta"> needs review</small>}
+                      </span>
+                    </Link>
+                  </td>
+                  <td>
+                    <span className={`score-pill ${scoreClass(score.overall)}`}>
+                      {Math.round(score.overall)}
+                    </span>
+                  </td>
+                  {dims.map((d) => (
+                    <td key={d}>
+                      {score.dimensions[d] != null ? Math.round(score.dimensions[d] * 10) : "–"}
+                    </td>
+                  ))}
+                  <td>
+                    <Link
+                      href={`/report/${sessionId}?candidate=${score.candidate_label}#candidate-report`}
+                      scroll={false}
+                      className="view-link"
+                    >
+                      View <Icon name="arrow-right" size={14} />
+                    </Link>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
