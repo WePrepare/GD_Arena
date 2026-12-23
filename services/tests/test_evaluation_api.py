@@ -1,5 +1,21 @@
 """Evaluation and report HTTP endpoints (FR-20, FR-30 – FR-32).
 
+Purpose:     API-level tests for `evaluation/router.py`: trigger an evaluation,
+             read status, scores and reports, check who is allowed to see what,
+             and confirm the no-Redis worker fallback.
+Why needed:  A pipeline that works behind a broken response model or a missing
+             permission check is still a broken feature. These tests exercise the
+             real HTTP routes against the in-memory test database.
+Contains:    the `evaluated` fixture (runs a whole session to COMPLETED through
+             the API) and tests for: usable status response, 404 before
+             evaluation, host-only trigger / scores / group report, candidates
+             reading only their own report, history, metrics, idempotent
+             re-evaluation, the synthesis narrative and the database-only worker.
+Used by:     pytest (run with `pytest services/tests/test_evaluation_api.py`).
+Depends on:  evaluation/router.py, evaluation/queue.py and worker.py (under
+             test), session/ repository, service, models and state, and
+             speech/service.py; fixtures from tests/conftest.py.
+
 The pipeline itself is covered in `test_evaluation_pipeline.py`; this covers the
 API surface over it — serialization, access control, and the states a client can
 observe. The response shapes are tested because a working pipeline behind a
@@ -31,15 +47,18 @@ async def evaluated(
 ):
     """A session run to COMPLETED, driven through the HTTP API."""
     session_id = uuid.UUID(gd_session["id"])
+    # Two candidates join the lobby and mark themselves ready...
     for header in (candidate_auth, second_candidate):
         await client.post("/api/v1/lobbies/join", json={"code": gd_session["code"]}, headers=header)
         await client.post(
             f"/api/v1/lobbies/{session_id}/ready", json={"ready": True}, headers=header
         )
+    # ...and the host starts the session.
     await client.post(f"/api/v1/sessions/{session_id}/start", headers=host_auth)
 
     async with session_factory() as db:
         gd = await session_repo.get_session_by_id(db, session_id)
+        # Add a third participant (the host as "C") directly, to get a 3-person group.
         await session_repo.add_participant(
             db,
             Participant(
@@ -51,11 +70,13 @@ async def evaluated(
                 is_ready=True,
             ),
         )
+        # Replay the scripted conversation as speech events plus transcript lines.
         for label, start, end, text in SCRIPT:
             await session_service.record_speech(db, gd, label, float(start), float(end))
             await persist_segment(db, gd.id, label, float(start), float(end), text, 0.92)
         await db.commit()
 
+    # End the session so it becomes eligible for evaluation.
     ended = await client.post(f"/api/v1/sessions/{session_id}/end", headers=host_auth)
     assert ended.status_code == 200, ended.text
     return gd_session
@@ -63,6 +84,7 @@ async def evaluated(
 
 async def test_evaluate_endpoint_returns_a_usable_status(client: AsyncClient, evaluated, host_auth):
     """Regression: the row's primary key is `id`, the wire field is `job_id`."""
+    # run_now=true evaluates inline, so the response reports a finished job.
     response = await client.post(
         f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
     )
@@ -82,6 +104,8 @@ async def test_evaluate_endpoint_returns_a_usable_status(client: AsyncClient, ev
 async def test_status_endpoint_matches_the_evaluate_response(
     client: AsyncClient, evaluated, host_auth
 ):
+    """The status endpoint returns the same job as the evaluate call."""
+    # Create the job, then read it back through the status endpoint.
     created = await client.post(
         f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
     )
@@ -93,6 +117,8 @@ async def test_status_endpoint_matches_the_evaluate_response(
 async def test_status_is_404_before_any_evaluation(
     client: AsyncClient, gd_session, host_auth, candidate_auth
 ):
+    """Status is 404 until an evaluation exists."""
+    # A lobby with a candidate but no evaluation requested yet.
     await client.post(
         "/api/v1/lobbies/join", json={"code": gd_session["code"]}, headers=candidate_auth
     )
@@ -105,6 +131,8 @@ async def test_status_is_404_before_any_evaluation(
 async def test_only_the_host_can_trigger_an_evaluation(
     client: AsyncClient, evaluated, candidate_auth
 ):
+    """A candidate cannot trigger an evaluation (403)."""
+    # A non-host calling the host-only endpoint must be refused.
     response = await client.post(
         f"/api/v1/sessions/{evaluated['id']}/evaluate", headers=candidate_auth
     )
@@ -114,10 +142,12 @@ async def test_only_the_host_can_trigger_an_evaluation(
 async def test_scores_endpoint_is_host_only(
     client: AsyncClient, evaluated, host_auth, candidate_auth
 ):
+    """Only the host can read all scores."""
     await client.post(
         f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
     )
 
+    # Host: sees one score per candidate, each within the 0-100 range with its weights.
     allowed = await client.get(f"/api/v1/sessions/{evaluated['id']}/scores", headers=host_auth)
     assert allowed.status_code == 200
     assert len(allowed.json()) == 3
@@ -125,6 +155,7 @@ async def test_scores_endpoint_is_host_only(
         assert 0 <= score["overall"] <= 100
         assert score["weights"]
 
+    # Candidate: refused.
     refused = await client.get(f"/api/v1/sessions/{evaluated['id']}/scores", headers=candidate_auth)
     assert refused.status_code == 403
 
@@ -136,6 +167,7 @@ async def test_a_candidate_reads_their_own_report(
     await client.post(
         f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
     )
+    # The candidate asks for "my report" and must get their own (label A).
     response = await client.get(
         f"/api/v1/sessions/{evaluated['id']}/report", headers=candidate_auth
     )
@@ -152,6 +184,7 @@ async def test_a_candidate_cannot_read_another_candidates_report(
     client: AsyncClient, evaluated, host_auth, candidate_auth
 ):
     """NFR-07 privacy."""
+    # Candidate A tries to open candidate B's report by label: must be forbidden.
     await client.post(
         f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
     )
@@ -162,6 +195,7 @@ async def test_a_candidate_cannot_read_another_candidates_report(
 
 
 async def test_the_host_can_read_any_candidates_report(client: AsyncClient, evaluated, host_auth):
+    """The host can open any candidate's report."""
     await client.post(
         f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
     )
@@ -178,6 +212,7 @@ async def test_the_group_report_is_host_only(
         f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
     )
 
+    # Host: gets the group report with a quality rating and participation numbers.
     allowed = await client.get(
         f"/api/v1/sessions/{evaluated['id']}/report/group", headers=host_auth
     )
@@ -186,6 +221,7 @@ async def test_the_group_report_is_host_only(
     assert body["discussion_quality"] in {"high", "moderate", "low"}
     assert "participation" in body
 
+    # Candidate: refused, because the report names who dominated or stayed silent.
     refused = await client.get(
         f"/api/v1/sessions/{evaluated['id']}/report/group", headers=candidate_auth
     )
@@ -193,12 +229,20 @@ async def test_the_group_report_is_host_only(
 
 
 async def test_history_reflects_a_completed_session(
-    client: AsyncClient, evaluated, host_auth, candidate_auth
+    session_factory, client: AsyncClient, evaluated, host_auth, candidate_auth
 ):
     """FR-31."""
+    from sqlalchemy import update
+
+    from services.evaluation.models import CandidateScore
+
     await client.post(
         f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
     )
+    async with session_factory() as db:  # the stub scores four dimensions; this one is a whole score
+        await db.execute(update(CandidateScore).values(metrics={"missing_dimensions": []}))
+        await db.commit()
+    # After one completed evaluation the candidate's history shows exactly that session.
     response = await client.get("/api/v1/me/history", headers=candidate_auth)
 
     assert response.status_code == 200, response.text
@@ -209,7 +253,36 @@ async def test_history_reflects_a_completed_session(
     assert body["entries"][0]["session_id"] == evaluated["id"]
 
 
+async def test_history_shows_a_flagged_score_but_does_not_count_it(
+    session_factory, client: AsyncClient, evaluated, host_auth, candidate_auth
+):
+    """A score the evaluation flagged for review is listed, marked, and left out of the average and trend."""
+    from sqlalchemy import update
+
+    from services.evaluation.models import CandidateScore
+
+    await client.post(
+        f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
+    )
+    async with session_factory() as db:
+        await db.execute(
+            update(CandidateScore).values(
+                needs_human_review=True, metrics={"missing_dimensions": ["behaviour"]}
+            )
+        )
+        await db.commit()
+
+    body = (await client.get("/api/v1/me/history", headers=candidate_auth)).json()
+
+    assert body["sessions_completed"] == 1
+    assert body["entries"][0]["needs_review"] is True
+    assert body["entries"][0]["incomplete"] is True
+    assert body["average_overall"] is None
+    assert body["trend"] == {}
+
+
 async def test_history_is_empty_for_a_new_candidate(client: AsyncClient, candidate_auth):
+    """A new candidate's history is empty."""
     response = await client.get("/api/v1/me/history", headers=candidate_auth)
     assert response.status_code == 200
     assert response.json() == {
@@ -224,12 +297,14 @@ async def test_metrics_endpoint_reports_the_deterministic_numbers(
     client: AsyncClient, evaluated, host_auth
 ):
     """FR-18 over HTTP."""
+    # The metrics are computed from the scripted speech events, not by a model.
     response = await client.get(f"/api/v1/sessions/{evaluated['id']}/metrics", headers=host_auth)
     assert response.status_code == 200, response.text
     body = response.json()
 
     assert body["total_speaking_seconds"] > 0
     assert set(body["candidates"]) == {"A", "B", "C"}
+    # Participation ratios across all candidates must add up to the whole floor.
     total = sum(c["participation_ratio"] for c in body["candidates"].values())
     assert total == pytest.approx(1.0, abs=0.01)
     # A spoke most in the script.
@@ -244,12 +319,14 @@ async def test_evaluating_an_already_completed_session_is_idempotent(
     Whichever arrives second must return the existing result, not fail on
     COMPLETED -> PREPARING. Caught live, where a worker is actually running.
     """
+    # First call does the work...
     first = await client.post(
         f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
     )
     assert first.status_code == 200, first.text
     assert first.json()["state"] == "COMPLETED"
 
+    # ...the second must return the same finished job instead of failing or duplicating.
     second = await client.post(
         f"/api/v1/sessions/{evaluated['id']}/evaluate?run_now=true", headers=host_auth
     )
@@ -269,6 +346,7 @@ async def test_the_report_carries_a_synthesis_narrative(
         f"/api/v1/sessions/{evaluated['id']}/report", headers=candidate_auth
     )
 
+    # Pull the narrative section out of the candidate's stored report.
     synthesis = response.json()["body"]["synthesis"]
     assert synthesis["error"] is None
     assert synthesis["summary"]
@@ -279,3 +357,136 @@ async def test_the_report_carries_a_synthesis_narrative(
     ]
     # And it has nowhere to put a score of its own.
     assert "overall_score" not in synthesis
+
+
+async def test_a_report_held_up_by_the_model_allowance_waits_then_runs_by_itself(
+    session_factory, client: AsyncClient, evaluated, host_auth, monkeypatch
+):
+    """Day 5: at Groq's daily cap every agent failed and the report never came.
+
+    The job now says why, in words a student reads, and the worker runs it again
+    once the allowance is due back.
+    """
+    from datetime import timedelta
+
+    from services.common.timeutil import utcnow
+    from services.evaluation import queue, worker
+    from services.evaluation import repository as eval_repo
+    from services.evaluation import service as eval_service
+    from services.llm import set_llm_provider
+    from services.llm.stub_provider import StubLLM
+
+    sid = evaluated["id"]
+    url = f"/api/v1/sessions/{sid}/evaluation"
+    await client.post(f"/api/v1/sessions/{sid}/evaluate", headers=host_auth)
+
+    async def unreachable(*args, **kwargs):
+        raise ConnectionError("redis is not running")
+
+    monkeypatch.setattr(queue, "read", unreachable)
+    monkeypatch.setattr(worker, "SessionFactory", session_factory)
+    monkeypatch.setattr(eval_service, "allowance_back_in", lambda: 600.0)
+    set_llm_provider(StubLLM(fail=True))
+    try:
+        assert await worker.drain(session_factory) == 0
+        status = (await client.get(url, headers=host_auth)).json()
+        assert status["state"] == "FAILED" and status["retry_after"]
+        assert "allowance" in status["error"] and "about 10 min" in status["error"]
+
+        async with session_factory() as db:  # not due yet: left alone
+            await worker.sweep(db)
+            await db.commit()
+        assert (await client.get(url, headers=host_auth)).json()["state"] == "FAILED"
+
+        async with session_factory() as db:  # due: queued again, and it runs
+            job = await eval_repo.latest_job(db, uuid.UUID(sid))
+            job.retry_after = utcnow() - timedelta(seconds=1)
+            await db.commit()
+        set_llm_provider(StubLLM())
+        monkeypatch.setattr(eval_service, "allowance_back_in", lambda: None)
+        async with session_factory() as db:
+            await worker.sweep(db)
+            await db.commit()
+        assert await worker.drain(session_factory) == 1
+        status = (await client.get(url, headers=host_auth)).json()
+        assert status["state"] == "COMPLETED" and status["retry_after"] is None
+    finally:
+        set_llm_provider(StubLLM())
+
+
+async def test_a_report_a_restart_cut_off_is_written_again_not_left_running(
+    session_factory, client: AsyncClient, evaluated, host_auth, monkeypatch
+):
+    """Day 5: a restart mid-evaluation left the job RUNNING and the page "analysing"."""
+    from services.evaluation import queue, worker
+    from services.evaluation import repository as eval_repo
+    from services.session.state import EvaluationState
+
+    sid = evaluated["id"]
+    url = f"/api/v1/sessions/{sid}/evaluation"
+    await client.post(f"/api/v1/sessions/{sid}/evaluate", headers=host_auth)
+    async with session_factory() as db:  # the process died here, mid-report
+        job = await eval_repo.latest_job(db, uuid.UUID(sid))
+        job.state = str(EvaluationState.RUNNING)
+        await db.commit()
+
+    assert await worker.recover_interrupted(session_factory) == 1
+    status = (await client.get(url, headers=host_auth)).json()
+    assert status["state"] == "FAILED" and "restarted" in status["error"]
+
+    async def unreachable(*args, **kwargs):
+        raise ConnectionError("redis is not running")
+
+    monkeypatch.setattr(queue, "read", unreachable)
+    async with session_factory() as db:
+        await worker.sweep(db)
+        await db.commit()
+    assert await worker.drain(session_factory) == 1
+    assert (await client.get(url, headers=host_auth)).json()["state"] == "COMPLETED"
+
+
+async def test_any_other_total_failure_is_not_retried_by_itself(
+    session_factory, client: AsyncClient, evaluated, host_auth, monkeypatch
+):
+    from services.evaluation import queue, worker
+    from services.llm import set_llm_provider
+    from services.llm.stub_provider import StubLLM
+
+    sid = evaluated["id"]
+    await client.post(f"/api/v1/sessions/{sid}/evaluate", headers=host_auth)
+
+    async def unreachable(*args, **kwargs):
+        raise ConnectionError("redis is not running")
+
+    monkeypatch.setattr(queue, "read", unreachable)
+    monkeypatch.setattr(worker, "SessionFactory", session_factory)
+    set_llm_provider(StubLLM(fail=True))
+    try:
+        assert await worker.drain(session_factory) == 0
+    finally:
+        set_llm_provider(StubLLM())
+    status = (await client.get(f"/api/v1/sessions/{sid}/evaluation", headers=host_auth)).json()
+    assert status["state"] == "FAILED" and status["retry_after"] is None
+
+
+async def test_without_redis_the_worker_runs_queued_jobs_from_the_database(
+    session_factory, client: AsyncClient, evaluated, host_auth, monkeypatch
+):
+    """No-Docker mode: the queue is unreachable, the job row is still the
+    authority, so the worker must evaluate it straight from the database."""
+    from services.evaluation import queue, worker
+
+    # Request (without run_now) so the job sits QUEUED, waiting for a worker.
+    queued = await client.post(f"/api/v1/sessions/{evaluated['id']}/evaluate", headers=host_auth)
+    assert queued.json()["state"] == "QUEUED"
+
+    async def unreachable(*args, **kwargs):
+        """Simulate Redis being unreachable."""
+        raise ConnectionError("redis is not running")
+
+    # Break the queue read, then drain: the worker must fall back to the database.
+    monkeypatch.setattr(queue, "read", unreachable)
+    assert await worker.drain(session_factory) == 1
+
+    status = await client.get(f"/api/v1/sessions/{evaluated['id']}/evaluation", headers=host_auth)
+    assert status.json()["state"] == "COMPLETED"

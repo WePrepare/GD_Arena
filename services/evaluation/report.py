@@ -1,5 +1,29 @@
 """Report assembly (FR-29, FR-30, design §33, §34).
 
+Purpose:     Turns finished results (aggregated scores, agent verdicts, measured
+             metrics, the Observer's final state) into the structures the user
+             sees: a report per candidate and one for the group.
+Why needed:  The report is what a candidate actually reads. Building it from
+             stored data with no model call means it can be regenerated at any
+             time and come out identical, and every line of feedback traces back
+             to timestamped evidence or a measured number (explainability).
+Contains:
+  - `DOMINANT_SHARE`, `UNDER_PARTICIPATION_SHARE`  thresholds for "held the
+        floor" and "barely spoke" (design §34).
+  - `DimensionDetail`, `CandidateReport`, `GroupReport`  the report shapes, with
+        `to_dict` for storage and the API.
+  - `_rank_evidence`, `_clock`, `_quoted`, `_dedupe`  small helpers (order
+        evidence, format time, shorten quotes, remove repeats).
+  - `entry_moments`, `_moment_lines`  find moments someone turned to the
+        candidate by name, so a quiet candidate gets concrete openings.
+  - `_metric_observations`  feedback lines produced by arithmetic on metrics.
+  - `build_candidate_report`  assemble one candidate's full report.
+  - `_discussion_quality`, `_consensus`, `build_group_report`  the group-level
+        summary, read from scores and the Observer's state.
+Used by:     evaluation/service.py and tests/test_report_quiet.py.
+Depends on:  common/contracts.py, evaluation/aggregator.py (`AggregatedScore`),
+             metrics/engine.py (`SessionMetrics`).
+
 Pure functions over already-computed results: aggregated scores, agent outputs
 and metrics in, report structures out. Nothing here calls a model, which means
 the report can be regenerated from stored data at any time and will come out
@@ -11,10 +35,12 @@ claude.md invariant 6) means every line traces back to either a timestamped
 piece of evidence or a measured number.
 """
 
-from dataclasses import asdict, dataclass, field
+import re  # sentence splitting and text clean-up
+from dataclasses import asdict, dataclass, field  # report containers and dict export
 
 from services.common.contracts import CandidateMetrics, EvaluationOutput, RollingState
 from services.evaluation.aggregator import AggregatedScore
+from services.evaluation.spec_dimensions import spec_dimensions
 from services.metrics.engine import SessionMetrics
 
 # Design §34: who held the floor, and who barely did.
@@ -24,6 +50,8 @@ UNDER_PARTICIPATION_SHARE = 0.10
 
 @dataclass(slots=True)
 class DimensionDetail:
+    """One scored dimension on a candidate report, with its strengths and evidence."""
+
     dimension: str
     score_10: float
     score_100: float
@@ -53,8 +81,22 @@ class CandidateReport:
     # synthesis agent from the dimension verdicts. Empty when it was
     # unavailable — the rest of the report stands on its own.
     synthesis: dict = field(default_factory=dict)
+    # Points deducted for interrupting, and when each interruption happened.
+    penalty: float = 0.0
+    interruption_times: list[float] = field(default_factory=list)
+    # M14 EC-14.1: moments someone turned to this candidate by name — openings.
+    entry_moments: list[dict] = field(default_factory=list)
+    # Change against the candidate's own earlier sessions (coaching only, see progress.py).
+    progress: dict = field(default_factory=dict)
+    # FR-14.15: the spec's six contribution measures, counted in code, each with its basis.
+    spec_dimensions: dict = field(default_factory=dict)
+    # The six skills, the coaching plan and the versions that produced the report.
+    skills: dict = field(default_factory=dict)
+    coaching: dict = field(default_factory=dict)
+    versions: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
+        """The report as a plain dict for storage and the API."""
         return asdict(self)
 
 
@@ -72,13 +114,19 @@ class GroupReport:
     turning_point: str
     unresolved_questions: list[str]
     participation: dict[str, float]
+    # FR-14.16: per candidate, an index and whether a big share was leading or bulldozing.
+    domination: dict[str, dict] = field(default_factory=dict)
+    # FR-14.14: typed edges between contributions (answer, challenge, support, extend, new).
+    discourse_graph: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
+        """The group report as a plain dict for storage and the API."""
         return asdict(self)
 
 
 def _rank_evidence(outputs: list[EvaluationOutput]) -> list[dict]:
     """Flatten evidence across dimensions, most confident first."""
+    # Gather every evidence item from every dimension, tagged with where it came from.
     items = [
         {
             "dimension": output.dimension,
@@ -89,33 +137,155 @@ def _rank_evidence(outputs: list[EvaluationOutput]) -> list[dict]:
         for output in outputs
         for item in output.evidence
     ]
+    # Most confident first; ties broken by time so the order is stable.
     return sorted(items, key=lambda i: (-i["confidence"], i["timestamp"]))
 
 
-def _metric_observations(metrics: CandidateMetrics) -> list[str]:
+# FR-14.17: how long after being named a candidate has to reply before it counts as missed.
+ENTRY_GRACE_SECONDS = 12.0
+
+
+def _clock(seconds: float) -> str:
+    """Format seconds as m:ss."""
+    # Clamp negatives to zero so a bad timestamp can't print "-1:-5".
+    whole = int(max(seconds, 0))
+    return f"{whole // 60}:{whole % 60:02d}"
+
+
+def entry_moments(
+    segments: list, candidate_label: str, display_name: str, speaker_names: dict[str, str]
+) -> list[dict]:
+    """Moments someone else turned to this candidate by name (M14 EC-14.1).
+
+    A ready-made opening the candidate could have taken — the moderator's "Asha,
+    what's your take?" — found in the transcript, so a quiet candidate's debrief
+    can point at real moments instead of telling them to "participate more".
+    """
+    # Match on the candidate's first name; too-short names would match by accident.
+    first = (display_name or "").split()[0] if (display_name or "").split() else ""
+    if len(first) < 2:
+        return []
+    named = re.compile(rf"\b{re.escape(first)}\b", re.IGNORECASE)
+    ordered = sorted(segments, key=lambda s: s.start)
+    moments = []
+    for segment in ordered:
+        if segment.candidate_id == candidate_label or not named.search(segment.text or ""):
+            continue
+        # The sentence that names them. Only an invitation counts — a question to
+        # them, or a line that opens on their name — not a passing mention such as
+        # "building on Asha's point", which offers them nothing (Day 5 review).
+        quote = next(
+            (s for s in re.split(r"(?<=[.!?।])\s+", segment.text) if named.search(s)),
+            segment.text,
+        )
+        bare = quote.strip().lstrip("\"'“‘(")
+        if not (bare.rstrip(" \"'”’)").endswith("?") or named.match(bare)):
+            continue
+        moments.append(
+            {
+                "timestamp": _clock(segment.start),
+                "seconds": round(float(segment.start), 2),
+                "speaker": speaker_names.get(segment.candidate_id, segment.candidate_id),
+                "line": segment.text,
+                "quote": quote,
+                # FR-14.17: did they take it?
+                "missed": not _took_the_floor(ordered, segment, candidate_label),
+            }
+        )
+    return moments
+
+
+def _took_the_floor(ordered: list, invitation, label: str) -> bool:
+    """Whether the candidate answered an invitation before the floor moved on.
+
+    Taken if theirs is the next voice after it — however long they took, so a
+    typed reply, or a spoken one waiting on transcription, is not "missed" — or
+    if they came in within the grace window even though someone else did too.
+    """
+    after = [s for s in ordered if s is not invitation and s.start >= invitation.end - 1.0]
+    for segment in after:
+        if segment.candidate_id == label:
+            return True
+        if segment.candidate_id != invitation.candidate_id:
+            # Someone else spoke first: taken only if they too came in at once.
+            return any(
+                s.candidate_id == label and s.start <= invitation.end + ENTRY_GRACE_SECONDS
+                for s in after
+            )
+    return False
+
+
+def _quoted(line: str, words: int = 20) -> str:
+    """The first `words` words of a line, with an ellipsis when it was cut."""
+    parts = line.split()
+    return " ".join(parts[:words]) + ("…" if len(parts) > words else "")
+
+
+def _moment_lines(moments: list[dict], limit: int) -> list[str]:
+    """Render up to `limit` entry moments as readable report lines."""
+    lines = []
+    # Turn each opening into one friendly, specific sentence.
+    for m in moments[:limit]:
+        quote = _quoted(m.get("quote") or m["line"])
+        lines.append(
+            f'At {m["timestamp"]}, {m["speaker"]} turned to you: "{quote}" — a ready-made '
+            'moment to come in. Even "I\'d add one thing…" would have done it.'
+        )
+    return lines
+
+
+def _metric_observations(
+    metrics: CandidateMetrics, moments: list[dict] | None = None
+) -> list[str]:
     """Feedback lines that come from arithmetic rather than a model."""
+    moments = moments or []
     lines: list[str] = []
     share = metrics.participation_ratio * 100
+    if metrics.turns == 0:
+        # EC-14.1: someone who said nothing gets encouragement and real openings,
+        # never disappointment. Nothing else here applies to them.
+        return [
+            "You didn't come into the discussion this time. That is where nearly everyone "
+            "starts, and it is the quickest thing to change: one sentence in the first two "
+            "minutes gets you in.",
+            *_moment_lines(moments, 3),
+        ]
+    # Talking far above an even share: suggest leaving room for others.
     if metrics.participation_ratio >= DOMINANT_SHARE:
         lines.append(
             f"You held {share:.0f}% of the speaking time — well above an even share. "
             "Leaving more space for others usually raises a group's overall quality."
         )
+    # Talking very little: suggest earlier entry points, using real openings if any.
     elif metrics.participation_ratio <= UNDER_PARTICIPATION_SHARE:
         lines.append(
-            f"You spoke for {share:.0f}% of the discussion. Your points landed, but there "
-            "were fewer of them than the group average — look for earlier entry points."
+            f"You spoke for {share:.0f}% of the discussion, less than an even share. Look "
+            "for earlier ways in: right after a question, or when someone finishes a point "
+            "you have a view on."
         )
+        lines.extend(_moment_lines(moments, 2))
+    missed = [m for m in moments if m.get("missed")]
+    if missed and metrics.turns > 0:
+        first_miss = missed[0]
+        lines.append(
+            f"{len(missed)} time{'s' if len(missed) > 1 else ''} someone turned to you and the "
+            f"floor moved on. At {first_miss['timestamp']}, {first_miss['speaker']} said: "
+            f'"{_quoted(first_miss.get("quote") or first_miss["line"])}" — answer straight '
+            "away, even briefly, and the opening is yours."
+        )
+    # Repeated interruptions.
     if metrics.interruptions >= 3:
         lines.append(
             f"You interrupted {metrics.interruptions} times. Letting a speaker finish "
             "tends to make a disagreement land harder, not softer."
         )
+    # No questions asked despite taking several turns.
     if metrics.questions == 0 and metrics.turns > 2:
         lines.append(
             "You asked no questions. Questions are one of the cheapest ways to shift a "
             "discussion's direction and are read as leadership."
         )
+    # Never built on anyone else's point.
     if metrics.responses == 0 and metrics.turns > 1:
         lines.append(
             "None of your contributions directly followed another candidate's point. "
@@ -131,9 +301,12 @@ def build_candidate_report(
     outputs: list[EvaluationOutput],
     metrics: CandidateMetrics,
     synthesis: dict | None = None,
+    moments: list[dict] | None = None,
+    segments: list | None = None,
 ) -> CandidateReport:
-    """FR-29 + FR-30."""
+    """FR-29 + FR-30. `moments`: where someone turned to this candidate by name."""
     by_dimension = {output.dimension: output for output in outputs}
+    # One detail block per scored dimension: the numbers plus that agent's evidence.
     details = [
         DimensionDetail(
             dimension=dimension,
@@ -153,10 +326,36 @@ def build_candidate_report(
         for dimension, value in sorted(score.dimensions.items())
     ]
 
+    # Merge strengths/weaknesses across agents, dropping duplicates; add measured feedback.
     strengths = _dedupe(s for output in outputs for s in output.strengths)
     weaknesses = _dedupe(w for output in outputs for w in output.weaknesses)
-    observations = _metric_observations(metrics)
+    observations = _metric_observations(metrics, moments)
 
+    if metrics.turns == 0:
+        # EC-14.1: the evaluators can only say "did not contribute" five ways; the
+        # debrief for someone who said nothing is about getting in, and it is kind.
+        return CandidateReport(
+            candidate_label=candidate_label,
+            display_name=display_name,
+            overall_score=score.overall,
+            dimensions=details,
+            strengths=strengths,
+            weaknesses=observations,
+            evidence=_rank_evidence(outputs),
+            metrics=metrics.model_dump(),
+            feedback=" ".join(observations),
+            needs_human_review=score.needs_human_review,
+            review_reasons=score.review_reasons,
+            synthesis=synthesis or {},
+            penalty=score.penalty,
+            interruption_times=score.interruption_times,
+            entry_moments=moments or [],
+            spec_dimensions=spec_dimensions(
+                candidate_label, metrics, moments or [], segments or []
+            ),
+        )
+
+    # Build the short plain-English summary paragraph, one sentence per fact.
     feedback_parts = [
         f"Overall: {score.overall:.0f}/100 across {len(score.weights)} weighted dimensions."
     ]
@@ -164,6 +363,12 @@ def build_candidate_report(
         feedback_parts.append("What worked: " + "; ".join(strengths[:3]) + ".")
     if weaknesses:
         feedback_parts.append("What to work on: " + "; ".join(weaknesses[:3]) + ".")
+    # Be explicit about any points lost to interruptions.
+    if score.penalty:
+        feedback_parts.append(
+            f"Interrupting cost you {score.penalty:g} points "
+            f"({score.interruptions} interruption{'s' if score.interruptions != 1 else ''})."
+        )
     feedback_parts.extend(observations)
 
     return CandidateReport(
@@ -179,21 +384,29 @@ def build_candidate_report(
         needs_human_review=score.needs_human_review,
         review_reasons=score.review_reasons,
         synthesis=synthesis or {},
+        penalty=score.penalty,
+        interruption_times=score.interruption_times,
+        entry_moments=moments or [],
+        spec_dimensions=spec_dimensions(candidate_label, metrics, moments or [], segments or []),
     )
 
 
 def _dedupe(items) -> list[str]:
+    """Remove repeats from a list of strings, keeping first-seen order."""
     seen: list[str] = []
     for item in items:
         cleaned = item.strip()
+        # Case-insensitive de-duplication; blank strings are dropped.
         if cleaned and cleaned.lower() not in {s.lower() for s in seen}:
             seen.append(cleaned)
     return seen
 
 
 def _discussion_quality(scores: dict[str, AggregatedScore]) -> str:
+    """A one-word rating of the whole discussion, derived from the candidates' scores."""
     if not scores:
         return "unknown"
+    # Bucket the average overall score into high / moderate / low.
     average = sum(s.overall for s in scores.values()) / len(scores)
     if average >= 75:
         return "high"
@@ -208,10 +421,13 @@ def _consensus(state: RollingState) -> str:
     Unresolved questions are the observable proxy the Observer already tracked;
     inventing a second judgement here would be a second, unexplainable opinion.
     """
+    # No arguments recorded means there is nothing to have agreed on.
     if not state.main_arguments:
         return "not established"
+    # Arguments but no open questions: the group got there.
     if not state.unresolved_questions:
         return "reached"
+    # More open questions than arguments: effectively no agreement.
     if len(state.unresolved_questions) >= len(state.main_arguments):
         return "none"
     return "partial"
@@ -225,6 +441,7 @@ def build_group_report(
     state: RollingState,
 ) -> GroupReport:
     """Design §34."""
+    # The Observer's most recent interaction note stands in for the turning point.
     turning_point = state.recent_interactions[-1] if state.recent_interactions else "not identified"
     return GroupReport(
         session_id=session_id,
@@ -239,4 +456,5 @@ def build_group_report(
         participation={
             label: round(m.participation_ratio, 4) for label, m in metrics.per_candidate.items()
         },
+        domination=metrics.domination(),
     )

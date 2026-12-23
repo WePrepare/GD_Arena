@@ -85,25 +85,30 @@ URL, a cloud account, or a managed service.
 
 - Do **not** add cloud provider SDKs, hosting configs, deploy pipelines,
   tunnels (ngrok/Cloudflare), or managed-service clients.
+- **One approved exception: ElevenLabs** (practice-mode TTS and Scribe STT), by
+  explicit product decision. It is called over plain HTTP from
+  `services/speech/tts.py` / `stt.py` behind the same thin interfaces, is optional
+  (no key = browser voices + Whisper/stub), and its key lives only in `.env`.
 - Do **not** add k8s manifests, Terraform, or CI deploy jobs.
 - Every service binds to `127.0.0.1` / `localhost`. Self-signed TLS only if a
   browser API forces it; plain HTTP otherwise.
 - Secrets live in a local `.env` (gitignored) with dev-only values — never real
   cloud credentials.
 
-Local port map (fixed — use these everywhere, don't invent new ones):
+Local port map (fixed — use these everywhere, don't invent new ones). They are
+M14's in the platform's `PORTS.txt`; take any new port from there:
 
 | Service | Local address |
 |---|---|
-| Frontend (Next.js dev) | http://localhost:3000 |
-| Backend API (FastAPI) | http://localhost:8000 (OpenAPI at `/docs`) |
-| WebSocket control plane | ws://localhost:8000/ws |
+| Frontend (Next.js) | http://localhost:5214 |
+| Backend API (FastAPI) | http://localhost:8114 (OpenAPI at `/docs`) |
+| WebSocket control plane | ws://localhost:8114/ws |
 | LiveKit (self-hosted, Docker) | ws://localhost:7880 (RTC 7881/tcp, 7882/udp) |
 | PostgreSQL | localhost:5442 |
 | Redis (cache + Streams) | localhost:6389 |
 | MinIO API / console | http://localhost:9010 / http://localhost:9011 |
-| Prometheus | http://localhost:9090 |
-| Grafana | http://localhost:3001 |
+| Prometheus | inside the compose network only (no host port) — via Grafana |
+| Grafana | http://localhost:8314 |
 
 Postgres, Redis and MinIO sit one block off their default ports (5432 / 6379 /
 9000-9001) because this machine already runs a native PostgreSQL service and

@@ -49,6 +49,13 @@ Three things are deliberately **not** done by a language model:
 
 ## Running it
 
+**One step:** double-click `start.bat` (or run `.\start.ps1`). It starts Docker
+Desktop if needed, brings up the containers, runs migrations, rebuilds the
+frontend only if its source changed, opens the backend and frontend in their own
+windows, waits until both answer, and opens http://localhost:5214. Safe to re-run.
+
+The manual steps below are what it automates.
+
 ### 1. Infrastructure
 
 ```bash
@@ -62,15 +69,20 @@ runs other projects' Postgres, Redis and MinIO.
 
 | Service | Address |
 |---|---|
-| Frontend (Next.js) | http://localhost:3000 |
-| Backend API | http://localhost:8000 — OpenAPI at `/docs` |
-| WebSocket control plane | ws://localhost:8000/ws/sessions/{id} |
-| LiveKit | ws://localhost:7880 |
+| Frontend (Next.js) | http://localhost:5214 |
+| Backend API | http://localhost:8114 — OpenAPI at `/docs` |
+| WebSocket control plane | ws://localhost:8114/ws/sessions/{id} |
+| LiveKit | ws://localhost:7880 (RTC 7881/tcp, 7882/udp) |
 | PostgreSQL | localhost:5442 |
 | Redis | localhost:6389 |
 | MinIO API / console | http://localhost:9010 / http://localhost:9011 |
-| Prometheus | http://localhost:9090 |
-| Grafana | http://localhost:3001 |
+| Prometheus | inside the compose network only — see it through Grafana |
+| Grafana | http://localhost:8314 |
+
+Every port is GD's own in the platform's `PORTS.txt` (M14: API 8114, web 5214;
+internal ops apps are 8300 + module number), so GD runs beside every other
+module without a clash, on its own and inside the platform alike. 8000 is the
+platform gateway's and 3000 is on PORTS.txt's do-not-use list.
 
 ### 2. Backend
 
@@ -79,10 +91,10 @@ cp .env.example .env                 # first run only
 python -m venv .venv
 ./.venv/Scripts/python.exe -m pip install -r services/requirements-dev.txt
 ./.venv/Scripts/alembic.exe upgrade head
-./.venv/Scripts/python.exe -m uvicorn services.main:app --host 127.0.0.1 --port 8000
+./.venv/Scripts/python.exe -m uvicorn services.main:app --host 127.0.0.1 --port 8114
 ```
 
-Check it: `curl http://localhost:8000/health` →
+Check it: `curl http://localhost:8114/health` →
 `{"status":"ok","checks":{"database":true,"redis":true}}`.
 
 Three background loops start with the app: the session timer ticker, the
@@ -109,6 +121,47 @@ The Python suite runs against in-memory SQLite with stubbed STT, LLM and object
 storage — **no Docker, no Redis, no model download and no API key required**.
 
 ---
+
+### Without Docker (AI-agent demo)
+
+The AI-agent demo needs none of the containers. SQLite replaces Postgres,
+`REDIS_URL=disabled` makes every Redis call fail instantly (events are dropped
+and the evaluation worker runs jobs straight from the database), recordings use
+the local filesystem, and agents publish no media so LiveKit is unused.
+
+```powershell
+# Backend (PowerShell, repo root)
+$env:DATABASE_URL = "sqlite+aiosqlite:///./gd_local.db"
+$env:REDIS_URL = "disabled"
+.\.venv\Scripts\alembic.exe upgrade head
+.\.venv\Scripts\python.exe -m uvicorn services.main:app --host 127.0.0.1 --port 8114
+
+# Frontend (second window)
+cd frontend; npm run build; npm start
+```
+
+`/health` reports `ok` with `"redis": null` — switched off by configuration is
+not a fault. What does not work without Docker: real audio/video between people
+(LiveKit). Transcription and evaluation still work.
+
+### As part of the AI Interviewer platform
+
+`start_gd.bat` runs GD the platform's way: API on **8114**, web app on **5214**
+(PORTS.txt), no Docker, each in a tab of the platform's terminal window. The
+platform's own `start.bat` (Platform_Shell) calls it, and its `stop` closes it.
+
+- **Sign-in is the platform's.** The shell's `/gd` page frames GD's `/platform`
+  page, which trades the platform's identity (Platform_Core `ai_core.identity`)
+  for GD's own tokens — `POST /api/v1/auth/platform`, on only with
+  `PLATFORM_BRIDGE=1`. Inside the frame GD drops its own brand and sign-out.
+- **Results reach the skill graph.** After each report, a platform student's
+  scores go to M04 as `gd_contribution` observations, quoting their own lines,
+  if they have practice consent there. Four dimensions map to M04's
+  communication concepts (`services/ai_platform/skill_graph.py`); content and
+  leadership have no honest match and stay in GD's report. M04 records the
+  evidence without moving its ability estimate (its rule EC-4.17).
+- **Model key:** the first `GROQ_API_KEYS` entry in `keys.txt` beside the repos
+  — one Groq organization per running app. Read into the API's process only.
 
 ## Optional: real STT and real evaluation
 
@@ -261,3 +314,8 @@ data it needs is already collected and exposed at `GET /api/v1/me/history`.
 The scaling material in design §42 and the production topology in §56 remain
 the target architecture on paper; none of it is built here. That is a
 deployment constraint, not a design change.
+
+## Deployment
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): containers, Terraform for AWS (ap-south-1),
+GitHub Actions, and what has not been verified yet. Nothing is deployed.
