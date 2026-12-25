@@ -32,6 +32,7 @@ from services.auth.models import Role, User  # role enum and user model
 from services.common.db import get_session  # session dependency
 from services.common.errors import AuthenticationError, PermissionDeniedError  # 401 / 403
 from services.common.security import decode_token  # verify the JWT
+from services.llm import student  # whose key pays for what this request asks a model
 
 # auto_error=False so a missing header reaches current_user, which raises our own 401.
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -51,7 +52,11 @@ async def current_user(
     # Verify signature and expiry, and that this is an access token (not a refresh token).
     claims = decode_token(credentials.credentials, "access")
     # Load the account so a deleted or disabled user is rejected even if the token is still valid.
-    return await service.get_current_user(session, claims.subject)
+    user = await service.get_current_user(session, claims.subject)
+    from services.ai_platform.bridge import platform_subject  # the bridge imports this module
+
+    student.set_payer(platform_subject(user.email))
+    return user
 
 
 # Shorthand for routes: `user: CurrentUser` injects the authenticated user.

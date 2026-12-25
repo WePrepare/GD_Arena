@@ -40,9 +40,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from services.auth import repository as auth_repo
 from services.auth.deps import CurrentUser, SessionDep
+from services.common.config import settings
 from services.common.db import get_session_factory
 from services.common.errors import DomainError
 from services.common.security import decode_token
+from services.llm import student
 from services.practice.engine import STUDENT_LABEL, PracticeRoom
 from services.practice.personas import PRESETS, resolve_personas
 from services.realtime.hub import Connection, hub
@@ -125,6 +127,8 @@ async def list_personas(user: CurrentUser) -> dict:
 @router.post("/api/v1/practice", response_model=SessionOut, status_code=status.HTTP_201_CREATED)
 async def create_practice(payload: PracticeCreate, db: SessionDep, user: CurrentUser) -> SessionOut:
     """Open a one-student "solo" session with the chosen personas."""
+    if settings.llm_provider.lower() == "openai":
+        await student.require_key(settings.openai_base_url)
     # Turn the requested presets / custom personas into stored rows (labels, stances).
     try:
         personas = resolve_personas(

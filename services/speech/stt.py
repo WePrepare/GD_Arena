@@ -46,6 +46,7 @@ from dataclasses import dataclass, field  # Utterance / Transcription containers
 from typing import Protocol, runtime_checkable  # the STTProvider interface
 
 from services.common.config import settings  # provider choice, keys, model names
+from services.llm import student  # whose key pays
 
 logger = logging.getLogger(__name__)
 
@@ -222,10 +223,14 @@ class OpenAICompatibleSTT:
             data["language"] = language
         # Network or HTTP errors become a RuntimeError, which the caller records as a FAILED chunk.
         try:
+            key = await student.key_for(self._key, self._base)
+        except student.NoStudentKey as exc:
+            raise RuntimeError(f"speech-to-text failed: {exc}") from exc
+        try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 response = await client.post(
                     f"{self._base}/audio/transcriptions",
-                    headers={"Authorization": f"Bearer {self._key}"},
+                    headers={"Authorization": f"Bearer {key}"},
                     data=data,
                     files={"file": ("utterance.wav", audio, "audio/wav")},
                 )

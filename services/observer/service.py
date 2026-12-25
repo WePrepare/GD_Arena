@@ -39,6 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker  # DB sessio
 from services.common.contracts import RollingState  # the Observer's output contract
 from services.common.db import SessionFactory  # default session factory
 from services.common.events import Event, publish  # announce state.updated
+from services.llm import student  # whose key pays
 from services.metrics import service as metrics_service  # fresh metrics for each window
 from services.observer.agent import observe  # one LLM update step
 from services.realtime.hub import hub  # push ideas/metrics to the room
@@ -179,7 +180,8 @@ async def _tick(factory: async_sessionmaker[AsyncSession]) -> None:
         for gd in live:
             # Isolate failures per session: one broken session must not stop the others.
             try:
-                await process_pending_chunks(db, gd)
+                with student.paying(await student.host_of(db, gd)):
+                    await process_pending_chunks(db, gd)
             except Exception as exc:
                 # An observer failure is contained to its session and never
                 # propagates to the live plane.
