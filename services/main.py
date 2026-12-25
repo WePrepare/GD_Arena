@@ -61,6 +61,7 @@ from services.notifications.router import router as notifications_router
 from services.observability.router import router as observability_router
 from services.observer.service import run_observer_loop
 from services.practice.router import router as practice_router
+from services.privacy.retention import run_daily as run_retention
 from services.privacy.router import router as privacy_router
 from services.realtime.fanout import RedisFanout
 from services.realtime.hub import hub
@@ -85,7 +86,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         "backend starting",
         extra={"env": settings.app_env, "url": f"http://{settings.api_host}:{settings.api_port}"},
     )
-    # Three background loops run in-process: one instance of everything, no
+    # The background loops run in-process: one instance of everything, no
     # scheduler and no separate worker service (claude.md "Deployment - LOCAL
     # ONLY"). None of them is on the request path, and each contains its own
     # failures, so a stalled loop degrades one capability rather than the app.
@@ -97,6 +98,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             asyncio.create_task(run_ticker(), name="session-timer"),
             asyncio.create_task(run_observer_loop(), name="observer-loop"),
             asyncio.create_task(run_worker(), name="evaluation-worker"),
+            asyncio.create_task(run_retention(), name="audio-retention"),
         ]
     if settings.hub_fanout:
         hub.fanout = RedisFanout()

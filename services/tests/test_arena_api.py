@@ -1,8 +1,10 @@
 """Event log, coaching, retry, consent, your data, placement, booking and limits."""
 
+import asyncio
 import uuid
 from datetime import timedelta
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import update
 
@@ -220,3 +222,23 @@ async def test_audio_past_retention_is_deleted(gd_session, session_factory):
         )
         assert await retention.purge_expired_audio(db) == 1
         assert not await get_object_store().exists("k")
+
+
+async def test_audio_retention_runs_by_itself_in_a_single_process_copy(
+    session_factory, monkeypatch
+):
+    """The privacy page promises a date; nothing outside this process keeps it there."""
+    runs = []
+
+    async def purge(db):
+        runs.append(db)
+        if len(runs) == 1:
+            raise RuntimeError("the disk is away")  # one bad day does not end the loop
+
+    monkeypatch.setattr(retention, "purge_expired_audio", purge)
+    loop = asyncio.create_task(retention.run_daily(session_factory, interval=0))
+    while len(runs) < 3:
+        await asyncio.sleep(0)
+    loop.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await loop
