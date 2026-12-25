@@ -52,6 +52,8 @@ from services.ai_platform.bridge import (
     require_signed_identity,
 )
 from services.common.config import REPO_ROOT, settings
+from services.common.contracts import EvaluationOutput
+from services.evaluation.aggregator import aggregate_candidate
 from services.speech.stt import StubSTT, set_stt_provider
 
 STUDENT = "4d0aa1c0-0000-4000-8000-000000000004"
@@ -389,16 +391,34 @@ async def test_results_reach_m04_when_the_words_were_heard(bridge_on, real_stt, 
     # Route the module's HTTP client to the fake M04, then send one candidate's results.
     m04 = FakeM04()
     _route_m04(monkeypatch, httpx.MockTransport(m04.handler))
-    score = SimpleNamespace(dimensions={"communication": 6.0, "behavior": 7.0})
+    score = SimpleNamespace(dimensions={"communication": 6.0, "behavior": 7.0}, folded={})
     segments = [SimpleNamespace(candidate_id="A", start=0.0, text="my words")]
     assert await skill_graph.send_results(SESSION, {"A": score}, segments, {"A": STUDENT}) == 2
+
+
+async def test_critical_thinking_reaches_m04_as_its_own_skill(bridge_on, real_stt, monkeypatch):
+    """The score folds it into content, so read from there it was never sent."""
+    m04 = FakeM04()
+    _route_m04(monkeypatch, httpx.MockTransport(m04.handler))
+    outputs = [
+        EvaluationOutput(
+            candidate_id="A", dimension=d, score=s, confidence=0.9, strengths=[], weaknesses=[],
+            evidence=[],
+        )
+        for d, s in (("content", 4.0), ("critical_thinking", 8.0), ("communication", 6.0))
+    ]
+    score = aggregate_candidate("A", outputs, {"content": 0.6, "communication": 0.4})
+    assert score.dimensions["content"] == 6.0  # the score itself is as it was
+    segments = [SimpleNamespace(candidate_id="A", start=0.0, text="my words")]
+    assert await skill_graph.send_results(SESSION, {"A": score}, segments, {"A": STUDENT}) == 2
+    assert "concept:explaining_tradeoffs" in str(m04.calls)
 
 
 async def test_with_the_stub_transcriber_nothing_reaches_the_skill_graph(bridge_on, monkeypatch):
     """The stub hears speech as canned sentences: never evidence of the student."""
     m04 = FakeM04()
     _route_m04(monkeypatch, httpx.MockTransport(m04.handler))
-    score = SimpleNamespace(dimensions={"communication": 6.0})
+    score = SimpleNamespace(dimensions={"communication": 6.0}, folded={})
     segments = [SimpleNamespace(candidate_id="A", start=0.0, text="my words")]
     assert await skill_graph.send_results(SESSION, {"A": score}, segments, {"A": STUDENT}) == 0
     assert m04.calls == []
@@ -406,7 +426,7 @@ async def test_with_the_stub_transcriber_nothing_reaches_the_skill_graph(bridge_
 
 async def test_m04_refusing_or_down_never_reaches_the_report(bridge_on, real_stt, monkeypatch):
     """M04 errors or outages are swallowed and return 0."""
-    score = SimpleNamespace(dimensions={"communication": 6.0})
+    score = SimpleNamespace(dimensions={"communication": 6.0}, folded={})
     segments = [SimpleNamespace(candidate_id="A", start=0.0, text="my words")]
     # Two failure modes: M04 answering 503, and M04 being unreachable.
     for transport in (
@@ -419,7 +439,7 @@ async def test_m04_refusing_or_down_never_reaches_the_report(bridge_on, real_stt
 
 async def test_results_are_not_sent_while_the_bridge_is_off():
     """With the bridge off, send_results sends nothing."""
-    score = SimpleNamespace(dimensions={"communication": 6.0})
+    score = SimpleNamespace(dimensions={"communication": 6.0}, folded={})
     segments = [SimpleNamespace(candidate_id="A", start=0.0, text="my words")]
     assert await skill_graph.send_results(SESSION, {"A": score}, segments, {"A": STUDENT}) == 0
 

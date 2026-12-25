@@ -77,6 +77,8 @@ class AggregatedScore:
     penalty: float = 0.0
     interruptions: int = 0
     interruption_times: list[float] = field(default_factory=list)
+    # Marks scored under another dimension's weight, before they were merged into it.
+    folded: dict[str, float] = field(default_factory=dict)
 
 
 def _fold_aliases(
@@ -182,6 +184,11 @@ def aggregate_candidate(
         needs_human_review=bool(reasons),
         missing_dimensions=sorted(missing),
         review_reasons=reasons,
+        folded={
+            d: round(sum(raw_scores[d]) / len(raw_scores[d]), 3)
+            for d in DIMENSION_ALIASES
+            if d in raw_scores
+        },
     )
 
 

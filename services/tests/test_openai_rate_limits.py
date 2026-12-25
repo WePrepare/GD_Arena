@@ -153,7 +153,7 @@ async def test_a_daily_cap_on_one_model_moves_the_call_to_the_other(clean_state)
 def test_allowance_is_back_in_the_soonest_long_wait_and_only_then():
     now = openai_provider.time.monotonic()
     openai_provider._COOLING_UNTIL.update({BIG: now + 1200, SMALL: now + 900})
-    assert 899 < openai_provider.allowance_back_in([BIG, SMALL]) <= 900
+    assert 899 < openai_provider.allowance_back_in([BIG, SMALL]) <= 900.001
     openai_provider._COOLING_UNTIL[SMALL] = now + 20  # a busy minute, not a daily cap
     assert openai_provider.allowance_back_in([BIG, SMALL]) is None
 

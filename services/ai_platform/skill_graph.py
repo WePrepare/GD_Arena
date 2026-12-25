@@ -217,7 +217,11 @@ async def send_results(
             continue
         try:
             sent += await send_candidate(
-                subject, session_id, dict(score.dimensions), own_lines(segments, label)
+                subject,
+                session_id,
+                # Critical thinking is merged into content for the score, and is its own skill here.
+                {**score.dimensions, **score.folded},
+                own_lines(segments, label),
             )
         except Exception as exc:  # M04 down or refusing: GD's report stands regardless
             logger.warning(
