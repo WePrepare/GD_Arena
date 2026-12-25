@@ -47,6 +47,7 @@ downstream sees it, so a non-strict response is checked, not trusted.
 """
 
 import asyncio  # semaphore for concurrency limit; sleeps while rate limited
+import hashlib  # names a student's allowance without holding their key
 import json  # parse model JSON; serialise tool arguments/results
 import logging  # rate-limit and retry warnings
 import random  # jitter for retry backoff
@@ -55,7 +56,7 @@ import time  # monotonic clock for model cooldowns
 from typing import Any  # JSON schema / message types
 
 from services.common.config import settings
-from services.llm import json_repair
+from services.llm import json_repair, student
 from services.llm.base import (
     LLMError,
     LLMResult,
@@ -70,6 +71,9 @@ logger = logging.getLogger(__name__)
 #: provider in the process, because the vendor's limit is per model, not per
 #: caller: the personas and the evaluators draw on the same buckets.
 _COOLING_UNTIL: dict[str, float] = {}
+#: A student's own key has its own allowance, so its cooling is kept apart. The
+#: platform's key has the empty bucket.
+_BUCKET_OF: dict[str, str] = {}
 
 
 #: A wait longer than this is a daily allowance, not a busy minute: the call
@@ -82,16 +86,16 @@ TEXT_TIMEOUT_SECONDS = 6.0
 HEDGE_AFTER_SECONDS = 1.5
 
 
-async def _model_with_headroom(models: list[str]) -> str:
+async def _model_with_headroom(models: list[str], bucket: str = "") -> str:
     """The first model not cooling; if all are, wait for the soonest to reopen."""
     now = time.monotonic()
     # Prefer the earliest model in priority order that is not rate limited.
     for model in models:
-        if _COOLING_UNTIL.get(model, 0.0) <= now:
+        if _COOLING_UNTIL.get(bucket + model, 0.0) <= now:
             return model
     # Every model is cooling: sleep until the one that reopens first.
-    soonest = min(models, key=lambda m: _COOLING_UNTIL.get(m, 0.0))
-    wait = _COOLING_UNTIL[soonest] - now
+    soonest = min(models, key=lambda m: _COOLING_UNTIL.get(bucket + m, 0.0))
+    wait = _COOLING_UNTIL[bucket + soonest] - now
     if wait > LONG_WAIT_SECONDS:
         raise QuotaExhausted(wait)
     await asyncio.sleep(max(wait, 0.0))
@@ -102,7 +106,8 @@ def allowance_back_in(models: list[str]) -> float | None:
     """Seconds until one of `models` is usable again, if every one is out for longer
     than a busy minute (a daily cap); None while any of them has headroom soon."""
     now = time.monotonic()
-    waits = [_COOLING_UNTIL.get(model, 0.0) - now for model in models]
+    bucket = _BUCKET_OF.get(student.payer() or "", "")
+    waits = [_COOLING_UNTIL.get(bucket + model, 0.0) - now for model in models]
     if not waits or min(waits) <= LONG_WAIT_SECONDS:
         return None
     return min(waits)
@@ -145,9 +150,16 @@ class OpenAIProvider:
         One organization's models, each inside its own published limit.
         """
         models = self._candidate_models(request.get("model") or self.model)
+        key = await student.key_for(self._api_key, self._base_url)
+        bucket = ""
+        if key != self._api_key:
+            client = client.with_options(api_key=key)
+            bucket = hashlib.sha256(key.encode()).hexdigest()[:12] + ":"
+        if who := student.payer():
+            _BUCKET_OF[who] = bucket
         for attempt in range(10):
             # Choose a model that is not currently rate limited.
-            request["model"] = await _model_with_headroom(models)
+            request["model"] = await _model_with_headroom(models, bucket)
             # Only reasoning models accept `reasoning_effort`; strip it for the rest.
             if _thinks_first(request["model"]) and settings.llm_reasoning_effort:
                 request["reasoning_effort"] = settings.llm_reasoning_effort
@@ -165,7 +177,7 @@ class OpenAIProvider:
                 if wait is None or attempt == 9:
                     raise
                 # 429: mark this model as cooling so every caller avoids it, then loop.
-                _COOLING_UNTIL[request["model"]] = time.monotonic() + wait
+                _COOLING_UNTIL[bucket + request["model"]] = time.monotonic() + wait
                 logger.warning(
                     "rate limited; model cooling",
                     extra={

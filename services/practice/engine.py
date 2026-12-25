@@ -64,7 +64,7 @@ from services.ai_platform.bridge import UNNAMED_STUDENT
 from services.briefs import service as briefs
 from services.coaching import nudges
 from services.eventlog import service as eventlog
-from services.llm import LLMError, QuotaExhausted, get_persona_llm_provider
+from services.llm import LLMError, QuotaExhausted, get_persona_llm_provider, student
 from services.observability.context import trace_context
 from services.observability.recorder import chain, record, span
 from services.panel_worker.lines import guard
@@ -251,6 +251,8 @@ class PracticeRoom:
         """Load the session's personas from the database and pick the moderator."""
         async with self.factory() as db:
             gd = await session_service.require_session(db, self.session_id)
+            # The room's tasks start after this, so they all inherit who pays.
+            student.set_payer(await student.host_of(db, gd))
             # Index personas by label (P1, P2...) and choose who also moderates.
             self.personas = {p["label"]: p for p in gd.personas}
             self.moderator = panel.pick_moderator(self.personas)

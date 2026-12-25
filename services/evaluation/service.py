@@ -93,7 +93,11 @@ from services.evaluation.report import (  # assemble report objects
 from services.evaluation.supervisor import run as run_supervisor
 from services.evaluation.synthesis import synthesise
 from services.evaluation.tools import TurnRecord
-from services.llm import QuotaExhausted, allowance_back_in
+from services.llm import (
+    QuotaExhausted,
+    allowance_back_in,
+    student,  # whose key pays
+)
 from services.metrics import service as metrics_service
 from services.metrics.discourse import build_discourse_graph
 from services.notifications.models import NotificationKind
@@ -345,6 +349,13 @@ async def request_evaluation(
 
 
 async def run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
+    """Execute one evaluation job, on the key of the student who hosted the session."""
+    gd = await session_repo.get_session_by_id(session, job.session_id)
+    with student.paying(await student.host_of(session, gd) if gd else None):
+        return await _run_job(session, job)
+
+
+async def _run_job(session: AsyncSession, job: EvaluationJob) -> EvaluationJob:
     """Execute one evaluation job end to end (design §20).
 
     Raises on failure so the worker can requeue. The session's own state is only
