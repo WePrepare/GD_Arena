@@ -3,10 +3,11 @@
 import logging
 import uuid
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from services.auth.models import User
+from services.auth.models import PasswordResetToken, Profile, RefreshToken, User
+from services.briefs.models import TopicBrief
 from services.coaching.models import Drill
 from services.common.config import settings
 from services.common.errors import ConflictError, NotFoundError, PermissionDeniedError
@@ -15,8 +16,11 @@ from services.common.timeutil import utcnow
 from services.evaluation.models import AgentOutput, CandidateScore, EvaluationJob, Report
 from services.eventlog import service as eventlog
 from services.eventlog.models import SessionEventRow
-from services.privacy.models import Consent, ReviewRequest
+from services.notifications.models import Notification
+from services.observability.models import EvalCase, EvalResult, Span
+from services.privacy.models import Booking, Consent, ReviewRequest, Slot
 from services.session.models import GDSession, Participant, SpeechEvent, Turn
+from services.session.state import EvaluationState, SessionState
 from services.speech.models import AudioChunk, RollingStateRow, TranscriptSegmentRow
 
 logger = logging.getLogger(__name__)
@@ -135,6 +139,107 @@ async def _delete_audio(session: AsyncSession, *where) -> None:
     await session.flush()
 
 
+async def _delete_trace_text(session: AsyncSession, session_id: uuid.UUID) -> None:
+    """The AI calls of a session, and saved copies of them: prompts hold what was said."""
+    spans = select(Span.id).where(Span.session_id == str(session_id))
+    cases = select(EvalCase.id).where(EvalCase.source_span_id.in_(spans))
+    await session.execute(delete(EvalResult).where(EvalResult.case_id.in_(cases)))
+    await session.execute(delete(EvalCase).where(EvalCase.source_span_id.in_(spans)))
+    await session.execute(delete(Span).where(Span.session_id == str(session_id)))
+
+
+async def _refuse_while_busy(session: AsyncSession, gd: GDSession) -> None:
+    """A discussion under way, or a report being written, would write its rows back."""
+    if gd.state in {SessionState.STARTING, SessionState.LIVE, SessionState.ENDING}:
+        raise ConflictError("wait for the session and its report to finish")
+    # A report that failed leaves its session EVALUATING for good, so ask the job.
+    writing = await session.scalar(
+        select(EvaluationJob.id)
+        .where(
+            EvaluationJob.session_id == gd.id,
+            EvaluationJob.state.not_in(
+                [str(EvaluationState.COMPLETED), str(EvaluationState.FAILED)]
+            ),
+        )
+        .limit(1)
+    )
+    if writing is not None:
+        raise ConflictError("wait for the session and its report to finish")
+
+
+async def _delete_whole_session(session: AsyncSession, gd: GDSession) -> None:
+    await _delete_audio(session, AudioChunk.session_id == gd.id)
+    await _delete_trace_text(session, gd.id)
+    jobs = select(EvaluationJob.id).where(EvaluationJob.session_id == gd.id)
+    for model in (AgentOutput, CandidateScore):
+        await session.execute(delete(model).where(model.job_id.in_(jobs)))
+    # A drill stays on the student's list, without the lines quoted from this session.
+    await session.execute(
+        update(Drill)
+        .where(Drill.source_session_id == gd.id)
+        .values(source_session_id=None, moments=[])
+    )
+    await session.execute(update(Slot).where(Slot.session_id == gd.id).values(session_id=None))
+    for model in (
+        Report,
+        EvaluationJob,
+        TranscriptSegmentRow,
+        RollingStateRow,
+        SpeechEvent,
+        Turn,
+        SessionEventRow,
+        ReviewRequest,
+        Consent,
+        Notification,
+        Participant,
+    ):
+        await session.execute(delete(model).where(model.session_id == gd.id))
+    await session.execute(delete(GDSession).where(GDSession.id == gd.id))
+
+
+async def _delete_own_words(session: AsyncSession, gd: GDSession, user: User, label: str) -> None:
+    """One speaker's share of a room other people were in."""
+    await _delete_audio(
+        session, AudioChunk.session_id == gd.id, AudioChunk.candidate_label == label
+    )
+    # Every AI call in the room was sent everybody's lines.
+    await _delete_trace_text(session, gd.id)
+    await session.execute(
+        delete(TranscriptSegmentRow).where(
+            TranscriptSegmentRow.session_id == gd.id,
+            TranscriptSegmentRow.candidate_label == label,
+        )
+    )
+    await session.execute(
+        delete(Report).where(Report.session_id == gd.id, Report.user_id == user.id)
+    )
+    jobs = select(EvaluationJob.id).where(EvaluationJob.session_id == gd.id)
+    # The markers' notes on this speaker quote them.
+    await session.execute(
+        delete(AgentOutput).where(
+            AgentOutput.job_id.in_(jobs), AgentOutput.candidate_label == label
+        )
+    )
+    await session.execute(
+        update(CandidateScore)
+        .where(CandidateScore.user_id == user.id, CandidateScore.job_id.in_(jobs))
+        .values(user_id=None)
+    )
+    await session.execute(
+        update(Drill)
+        .where(Drill.source_session_id == gd.id, Drill.user_id == user.id)
+        .values(source_session_id=None, moments=[])
+    )
+    # Other people's log stays; this speaker's words are taken out of it.
+    await session.execute(
+        delete(SessionEventRow).where(
+            SessionEventRow.session_id == gd.id,
+            SessionEventRow.actor == label,
+            SessionEventRow.kind == str(eventlog.Kind.LINE),
+        )
+    )
+
+
 async def delete_session_data(session: AsyncSession, session_id: uuid.UUID, user: User) -> str:
     """Delete a practice session entirely, or only your own words in a shared room."""
     gd = await session.get(GDSession, session_id)
@@ -147,61 +252,79 @@ async def delete_session_data(session: AsyncSession, session_id: uuid.UUID, user
         )
     if gd is None or seat is None:
         raise NotFoundError("no such session of yours")
-    if str(gd.state) in {"LIVE", "STARTING", "EVALUATING"}:
-        raise ConflictError("wait for the session and its report to finish")
+    await _refuse_while_busy(session, gd)
     if gd.mode == "solo":
-        await _delete_audio(session, AudioChunk.session_id == session_id)
-        jobs = select(EvaluationJob.id).where(EvaluationJob.session_id == session_id)
-        for model in (AgentOutput, CandidateScore):
-            await session.execute(delete(model).where(model.job_id.in_(jobs)))
-        for model in (
-            Report,
-            EvaluationJob,
-            TranscriptSegmentRow,
-            RollingStateRow,
-            SpeechEvent,
-            Turn,
-            SessionEventRow,
-            ReviewRequest,
-            Consent,
-            Participant,
-        ):
-            await session.execute(delete(model).where(model.session_id == session_id))
-        await session.delete(gd)
-        await session.flush()
+        await _delete_whole_session(session, gd)
         return "session"
-    label = seat.candidate_label
-    await _delete_audio(
-        session, AudioChunk.session_id == session_id, AudioChunk.candidate_label == label
-    )
-    await session.execute(
-        delete(TranscriptSegmentRow).where(
-            TranscriptSegmentRow.session_id == session_id,
-            TranscriptSegmentRow.candidate_label == label,
-        )
-    )
-    await session.execute(
-        delete(Report).where(Report.session_id == session_id, Report.user_id == user.id)
-    )
-    await session.execute(
-        update(CandidateScore)
-        .where(CandidateScore.user_id == user.id)
-        .where(
-            CandidateScore.job_id.in_(
-                select(EvaluationJob.id).where(EvaluationJob.session_id == session_id)
-            )
-        )
-        .values(user_id=None)
-    )
-    # Other people's log stays; this speaker's words are taken out of it.
-    await session.execute(
-        delete(SessionEventRow).where(
-            SessionEventRow.session_id == session_id,
-            SessionEventRow.actor == label,
-            SessionEventRow.kind == str(eventlog.Kind.LINE),
-        )
-    )
+    await _delete_own_words(session, gd, user, seat.candidate_label)
     return "your_data"
+
+
+async def erase_user(session: AsyncSession, user: User) -> dict[str, int]:
+    """Everything held about this user, and the account itself.
+
+    Their own practice goes whole. A room other people were in keeps those people's
+    words and reports; this user's go, and a room they opened passes to somebody still
+    in it. Nothing is deleted if one of their discussions is still under way.
+    """
+    seats = {
+        seat.session_id: seat
+        for seat in (
+            await session.execute(select(Participant).where(Participant.user_id == user.id))
+        ).scalars()
+    }
+    rooms = list(
+        (
+            await session.execute(
+                select(GDSession)
+                .where(or_(GDSession.host_id == user.id, GDSession.id.in_(list(seats))))
+                .execution_options(populate_existing=True)
+            )
+        ).scalars()
+    )
+    for gd in rooms:
+        await _refuse_while_busy(session, gd)
+    removed = {"discussions": 0, "shared_rooms": 0}
+    for gd in rooms:
+        others = [p.user_id for p in gd.participants if p.user_id != user.id]
+        if gd.mode == "solo" or not others:
+            await _delete_whole_session(session, gd)
+            removed["discussions"] += 1
+            continue
+        seat = seats.get(gd.id)
+        if seat is not None:
+            await _delete_own_words(session, gd, user, seat.candidate_label)
+        if gd.host_id == user.id:
+            await session.execute(
+                update(GDSession).where(GDSession.id == gd.id).values(host_id=others[0])
+            )
+        removed["shared_rooms"] += 1
+    # Named one by one: SQLite does not follow ON DELETE unless it is told to.
+    slots = select(Slot.id).where(Slot.created_by == user.id)
+    await session.execute(delete(Booking).where(Booking.slot_id.in_(slots)))
+    await session.execute(delete(Slot).where(Slot.created_by == user.id))
+    await session.execute(
+        update(CandidateScore).where(CandidateScore.user_id == user.id).values(user_id=None)
+    )
+    await session.execute(
+        update(TopicBrief).where(TopicBrief.reviewed_by == user.id).values(reviewed_by=None)
+    )
+    for model in (
+        Participant,
+        Report,
+        Drill,
+        Consent,
+        ReviewRequest,
+        Booking,
+        Notification,
+        RefreshToken,
+        PasswordResetToken,
+        Profile,
+    ):
+        await session.execute(delete(model).where(model.user_id == user.id))
+    await session.execute(delete(User).where(User.id == user.id))
+    session.expunge_all()
+    return removed
 
 
 async def request_review(

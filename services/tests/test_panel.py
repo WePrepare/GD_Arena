@@ -830,3 +830,43 @@ async def test_for_against_and_case_formats_shape_the_room(client: AsyncClient, 
         headers=candidate_auth,
     )
     assert thin_case.status_code == 422
+
+
+async def test_the_level_the_student_chose_changes_the_room(
+    client: AsyncClient, candidate_auth: dict, session_factory
+):
+    """The setup page describes three levels; until 2026-12-25 the room never read them."""
+    rooms = {}
+    for level in ("beginner", "intermediate", "advanced"):
+        made = await client.post(
+            "/api/v1/practice",
+            json={
+                "topic": "Should companies make remote work the default?",
+                "personas": [{"preset": "arjun"}],
+                "difficulty": level,
+            },
+            headers=candidate_auth,
+        )
+        assert made.status_code == 201, made.text
+        room = PracticeRoom(session_factory, uuid.UUID(made.json()["id"]), "Asha", _noop, _noop)
+        await room.load()
+        rooms[level] = room.level
+        await room.close()
+        left = await client.post(
+            f"/api/v1/lobbies/{made.json()['id']}/leave", headers=candidate_auth
+        )
+        assert left.is_success, left.text
+    beginner, usual, advanced = (rooms[k] for k in ("beginner", "intermediate", "advanced"))
+    assert beginner.patience > usual.patience > advanced.patience
+    assert beginner.crowding < usual.crowding < advanced.crowding
+    assert usual == panel.Level()  # the middle level is the pace everything was tuned at
+
+    def prompt(level):
+        return panel.persona_system(
+            {"name": "Arjun", "persona": "The analyst."}, student="Asha", others="", topic="T",
+            max_words=35, clock_guidance="", is_moderator=False, manner=level.manner,
+        )
+
+    assert "leave them room" in prompt(beginner)
+    assert "never rude to the person" in prompt(advanced)
+    assert "level" not in prompt(usual)

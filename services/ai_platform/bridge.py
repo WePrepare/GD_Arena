@@ -8,11 +8,14 @@ GD's own tokens from then on. They never see a GD password; there is none they
 could use.
 
 Off unless PLATFORM_BRIDGE=1 (the platform's launcher sets it), so a standalone
-GD exposes nothing new. Outside AI_AUTH_MODE=dev the platform's identity fails
-closed, and so does this.
+GD exposes nothing new. On a laptop (AI_AUTH_MODE=dev) the plain headers are
+believed. Anywhere else GD has a public address of its own, so a header a browser
+can type proves nothing: `require_signed_identity` makes the app refuse to start
+without IDENTITY_SECRET, and only what the shell signed names a student.
 
-Purpose:    one endpoint, `POST /api/v1/auth/platform`, that turns the platform
-            shell's identity headers into GD's own access/refresh tokens.
+Purpose:    `POST /api/v1/auth/platform`, which turns the platform shell's identity
+            into GD's own access/refresh tokens, and
+            `DELETE /v1/gd/candidate/{id}`, the platform's erase convention.
 Why needed: inside the AI Interviewer platform a student is already signed in;
             without this bridge they would have to register and log in to GD a
             second time.
@@ -22,8 +25,10 @@ Contains:
     platform_email   - builds the synthetic GD email for a platform subject.
     platform_subject - the reverse: recover the platform subject from that email
                        (used to know a candidate came from the platform).
+    require_signed_identity - at startup: believe only the shell's signature.
     sign_in_with_platform - the route: verify identity, create the account once,
                        return GD tokens.
+    erase_candidate  - the route Settings calls when a student deletes their data.
 Used by:    evaluation/service, main (mounts the router), practice/engine,
             tests/test_platform.
 Depends on: auth (repository, deps, models, schemas, service), common/config
@@ -36,6 +41,7 @@ from urllib.parse import unquote  # decode the URI-encoded display-name header
 
 from ai_core.identity import Role as PlatformRole  # the platform's role enum (from Platform_Core)
 from ai_core.identity import principal_from_headers  # read identity from the shell's headers
+from ai_core.signed_identity import install_from_env  # believe only what the shell signed
 from fastapi import APIRouter, HTTPException, Request  # route, errors and raw request headers
 
 from services.auth import repository as repo  # find/create GD accounts
@@ -45,8 +51,11 @@ from services.auth.schemas import TokenPair  # GD's own access/refresh tokens
 from services.auth.service import issue_pair  # mint GD tokens for a user
 from services.common.config import settings  # platform_bridge on/off switch
 from services.common.security import hash_password  # hash the throwaway password
+from services.privacy import service as privacy  # erase a student
 
 router = APIRouter(prefix="/api/v1/auth", tags=["platform"])
+#: Under the platform's own noun, so the shell can route to it (`/v1/<noun>/...`).
+erase_router = APIRouter(prefix="/v1/gd", tags=["platform"])
 
 #: What a platform student with no name on record is called on screen. It is
 #: the shell's own fallback, and a role, not a name: the practice room speaks
@@ -70,6 +79,15 @@ def platform_subject(email: str) -> str | None:
     # Only addresses under our reserved domain were made by the bridge.
     local, _, domain = (email or "").rpartition("@")
     return local if domain == PLATFORM_EMAIL_DOMAIN and local else None
+
+
+def require_signed_identity() -> None:
+    """Called at startup. On a laptop with no IDENTITY_SECRET this changes nothing."""
+    if settings.platform_bridge and not install_from_env() and settings.app_env != "local":
+        raise RuntimeError(
+            "PLATFORM_BRIDGE=1 outside APP_ENV=local needs IDENTITY_SECRET, the value the "
+            "shell signs with; without it anybody could sign in as any student"
+        )
 
 
 @router.post("/platform", response_model=TokenPair)
@@ -106,3 +124,18 @@ async def sign_in_with_platform(request: Request, db: SessionDep) -> TokenPair:
         user.full_name = name
     # Hand back GD's own tokens so the rest of GD works exactly as for a normal login.
     return await issue_pair(db, user)
+
+
+@erase_router.delete("/candidate/{candidate_id}", tags=["rights"])
+async def erase_candidate(candidate_id: str, request: Request, db: SessionDep) -> dict:
+    """Settings, delete my data: this student's discussions, words, reports and account."""
+    if not settings.platform_bridge:
+        raise HTTPException(status_code=404, detail="platform sign-in is not enabled here")
+    principal = principal_from_headers(dict(request.headers))
+    if principal is None or not (
+        principal.is_self(candidate_id) or principal.role is PlatformRole.admin
+    ):
+        raise HTTPException(status_code=403, detail="You can only erase your own data.")
+    user = await repo.get_user_by_email(db, platform_email(candidate_id))
+    removed = await privacy.erase_user(db, user) if user is not None else {}
+    return {"erased": candidate_id, "removed": removed}

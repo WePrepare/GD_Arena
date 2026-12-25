@@ -1,8 +1,10 @@
 """Event log, coaching, retry, consent, your data, placement, booking and limits."""
 
+import asyncio
 import uuid
 from datetime import timedelta
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import update
 
@@ -187,9 +189,11 @@ async def test_a_booked_slot_opens_a_room_that_ai_will_fill(
 async def test_daily_cap_and_rate_limit(client: AsyncClient, candidate_auth: dict, monkeypatch):
     monkeypatch.setattr(settings, "daily_session_cap", 1)
     gd = await _practice(client, candidate_auth)
-    await client.post(f"/api/v1/sessions/{gd['id']}/leave", headers=candidate_auth)
+    left = await client.post(f"/api/v1/lobbies/{gd['id']}/leave", headers=candidate_auth)
+    assert left.is_success, left.text
     again = await client.post("/api/v1/practice", json=PRACTICE, headers=candidate_auth)
     assert again.status_code == 409
+    assert "today's session limit" in again.text
 
     monkeypatch.setattr(settings, "rate_limit_per_minute", 2)
     codes = [
@@ -220,3 +224,23 @@ async def test_audio_past_retention_is_deleted(gd_session, session_factory):
         )
         assert await retention.purge_expired_audio(db) == 1
         assert not await get_object_store().exists("k")
+
+
+async def test_audio_retention_runs_by_itself_in_a_single_process_copy(
+    session_factory, monkeypatch
+):
+    """The privacy page promises a date; nothing outside this process keeps it there."""
+    runs = []
+
+    async def purge(db):
+        runs.append(db)
+        if len(runs) == 1:
+            raise RuntimeError("the disk is away")  # one bad day does not end the loop
+
+    monkeypatch.setattr(retention, "purge_expired_audio", purge)
+    loop = asyncio.create_task(retention.run_daily(session_factory, interval=0))
+    while len(runs) < 3:
+        await asyncio.sleep(0)
+    loop.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await loop

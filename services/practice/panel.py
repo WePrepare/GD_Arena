@@ -50,6 +50,7 @@ from __future__ import annotations
 import random  # shuffle stances/angles; jitter bids
 import re  # word extraction and "are you an AI?" detection
 from collections.abc import Mapping  # read-only dict-like persona/floor inputs
+from dataclasses import dataclass  # Level container
 
 # The student's transcript label in practice mode (personas are P1, P2, ...).
 STUDENT = "A"
@@ -140,6 +141,43 @@ _RUDE = re.compile(
     r"waste\s+of\s+(time|space)|loser|fool(ish)?)",
     re.IGNORECASE,
 )
+
+
+
+@dataclass(frozen=True, slots=True)
+class Level:
+    """What the level the student chose changes: the pace, and how hard the panel pushes."""
+
+    #: How long a quiet room is left quiet, against the usual wait.
+    patience: float = 1.0
+    #: How often a second persona follows the first, against the usual chance.
+    crowding: float = 1.0
+    manner: str = ""
+
+
+#: The setup page describes these three to the student; intermediate is the usual pace.
+LEVELS: dict[str, Level] = {
+    "beginner": Level(
+        patience=1.6,
+        crowding=0.4,
+        manner="The student chose the beginner level. Be warm and patient: say what is sound in "
+        "a point before you differ, raise one gentle challenge at a time, and leave them room.",
+    ),
+    "intermediate": Level(),
+    "advanced": Level(
+        patience=0.5,
+        crowding=1.7,
+        manner="The student chose the advanced level, close to a real placement round. Be "
+        "assertive: press on weak reasoning at once, ask for the reason when a claim has none, "
+        "and do not soften a disagreement. Hard on the argument, never rude to the person.",
+    ),
+}
+
+
+def level_for(difficulty: str | None) -> Level:
+    """The level for a session's stored difficulty; an unknown one is the usual pace."""
+    return LEVELS.get(str(difficulty or ""), LEVELS["intermediate"])
+
 
 # Words in a persona brief that mark it as a natural moderator.
 _MODERATOR_HINTS = ("moderat", "summaris", "summariz", "bridges", "invites quieter")
@@ -342,6 +380,7 @@ def persona_system(
     asked_ai: bool = False,
     named: bool = True,
     reply: str = "json",
+    manner: str = "",
 ) -> str:
     """The whole system prompt for one persona line.
 
@@ -394,6 +433,9 @@ def persona_system(
         "open with a clear point of view. Stay aware of the clock: you may mention time "
         "naturally (for example 'we are running short') but never contradict it."
     )
+    # How hard to push, by the level the student chose.
+    if manner:
+        parts.append(manner)
     # Time awareness (from timing.py), then any turn-specific instruction.
     parts.append(clock_guidance)
     if asked_ai:

@@ -27,10 +27,12 @@ import uuid
 import pytest
 from httpx import AsyncClient
 
+from services.auth import repository as auth_repo
 from services.practice import engine
 from services.practice.engine import STUDENT_LABEL, PracticeRoom
 from services.practice.personas import resolve_personas
 from services.session import repository as session_repo
+from services.session import service as session_service
 from services.speech.stt import StubSTT, set_stt_provider
 from services.speech.tts import StubTTS, set_tts_provider
 
@@ -93,9 +95,6 @@ async def test_practice_session_seats_the_student_and_the_personas(
     assert [p["candidate_label"] for p in body["participants"]] == ["A"]
     # Personas are stored with labels that cannot collide with a candidate's.
     assert [p["label"] for p in resolve_personas(PRACTICE["personas"])] == ["P1", "P2"]
-    # One live seat per student applies to practice too.
-    again = await client.post("/api/v1/practice", json=PRACTICE, headers=candidate_auth)
-    assert again.status_code == 409
 
 
 async def test_unknown_persona_preset_is_rejected(client: AsyncClient, candidate_auth: dict):
@@ -487,3 +486,23 @@ async def test_with_no_voice_service_the_replay_returns_text_for_the_browser(
         "speaker": "Bhavana",
         "audio": False,
     }
+
+
+async def test_a_practice_never_begun_does_not_lock_the_student_out(
+    client: AsyncClient, candidate_auth: dict, session_factory
+):
+    """Going back from the room to change the topic used to end in "leave or finish it first"."""
+    first = await client.post("/api/v1/practice", json=PRACTICE, headers=candidate_auth)
+    second = await client.post("/api/v1/practice", json=PRACTICE, headers=candidate_auth)
+    assert (first.status_code, second.status_code) == (201, 201), second.text
+
+    # One live seat per student applies to practice too: one that has begun holds it.
+    me = (await client.get("/api/v1/auth/me", headers=candidate_auth)).json()["email"]
+    async with session_factory() as db:
+        user = await auth_repo.get_user_by_email(db, me)
+        gd = await session_service.require_session(db, uuid.UUID(second.json()["id"]))
+        await session_service.set_ready(db, gd, user, True)
+        await session_service.start_session(db, gd)
+        await db.commit()
+    third = await client.post("/api/v1/practice", json=PRACTICE, headers=candidate_auth)
+    assert third.status_code == 409

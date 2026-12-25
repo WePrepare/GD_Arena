@@ -24,7 +24,7 @@ edge-tts==7.3.1
 
 # The AI Interviewer platform (M14): its identity contract and service headers.
 # sqlmodel is pinned because ai-core's own range would lift pydantic past 2.10.
-ai-core @ git+https://github.com/WePrepare/Platform_Core@v0.38.0#subdirectory=python
+ai-core @ git+https://github.com/WePrepare/Platform_Core@v0.49.0#subdirectory=python
 sqlmodel==0.0.22
 
 # AWS: S3, SQS and Polly (used only when configured).

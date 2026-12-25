@@ -1,19 +1,22 @@
 "use client";
 
 /**
- * `/platform?candidate=…&name=…&next=…` — the way in from the AI Interviewer
+ * `/platform#access_token=…&refresh_token=…` — the way in from the AI Interviewer
  * platform (M14 Day 4).
  *
- * The shell frames this page with the student it has signed in. GD exchanges
- * that for its own tokens (`POST /api/v1/auth/platform`) and moves on, so the
- * student never sees GD's sign-in, and a second student in the same browser
- * replaces the first rather than inheriting their account.
+ * The shell has signed the student in to GD (`POST /api/v1/auth/platform`, with an
+ * identity only it can sign) and frames this page with GD's tokens. They come after
+ * the `#`, which a browser never sends to a server, and are taken off the address
+ * at once. The student never sees GD's sign-in, and a second student in the same
+ * browser replaces the first rather than inheriting their account.
+ *
+ * `/platform?candidate=…&name=…` still works on a laptop, where GD believes it.
  */
 
 import { useRouter, useSearchParams } from "next/navigation";  // read the query string and redirect
 import { Suspense, useEffect, useRef, useState } from "react";  // suspense, effects and refs
 
-import { platformSignIn, tokenStore } from "@/lib/api";  // platform sign-in and token storage
+import { platformSignIn, tokensFromHash, tokenStore } from "@/lib/api";  // platform sign-in and token storage
 import { useAuth } from "@/lib/auth-context";  // reload the user after sign-in
 import { markEmbedded } from "@/lib/embedded";  // mark this tab as embedded in the platform shell
 
@@ -36,14 +39,16 @@ function PlatformSignIn() {
   useEffect(() => {
     if (started.current) return; // StrictMode runs effects twice in development
     started.current = true;
+    const given = tokensFromHash(window.location.hash);
+    if (given) window.history.replaceState(null, "", window.location.pathname + window.location.search);
     const candidate = (params.get("candidate") ?? "").trim();
-    if (!candidate) {
+    if (!given && !candidate) {
       setError("The platform did not say who you are. Open group discussion from its menu.");
       return;
     }
     markEmbedded();
     tokenStore.clear();
-    platformSignIn(candidate, params.get("name") ?? "")
+    (given ? Promise.resolve(given) : platformSignIn(candidate, params.get("name") ?? ""))
       .then(async (pair) => {
         tokenStore.save(pair);
         await refreshUser();

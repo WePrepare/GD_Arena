@@ -8,8 +8,11 @@ import { useAuth } from "@/lib/auth-context";
 import type { PersonaPreset } from "@/lib/types";
 
 const MAX_PERSONAS = 5;
-/** Where the Mock Interview lives, beside this module. */
-const MOCK_URL = process.env.NEXT_PUBLIC_MOCK_URL ?? "/mock";
+/**
+ * Where the Mock Interview lives: the platform's own address, not a path here. Unset, there is
+ * nowhere to link to, so the page doesn't. It opens in the whole window, not inside the frame.
+ */
+const MOCK_URL = process.env.NEXT_PUBLIC_MOCK_URL ?? "";
 
 type Format = "open" | "for_against" | "case";
 
@@ -22,7 +25,7 @@ const FORMATS: { id: Format; icon: string; title: string; sub: string }[] = [
 const LEVELS: { id: string; icon: string; title: string; sub: string; tag: string }[] = [
   { id: "beginner", icon: "sprout", title: "Beginner", sub: "Gentle peers. Room to think between turns.", tag: "A good place to start" },
   { id: "intermediate", icon: "timer", title: "Intermediate", sub: "Peers push back and take the floor.", tag: "Feel the real round" },
-  { id: "advanced", icon: "flame", title: "Advanced", sub: "Assertive, fast, and quick to interrupt.", tag: "Bring your best listening" },
+  { id: "advanced", icon: "flame", title: "Advanced", sub: "Assertive and fast. They rarely leave a gap.", tag: "Bring your best listening" },
 ];
 
 const MINUTES = [3, 5, 8, 10, 15];
@@ -147,11 +150,13 @@ export default function NewPracticePage() {
           <section aria-label="Format of the room" className="gdset-sec">
             <StepHead n={num()} title="What are we practising?" />
             <div className="gdset-row">
-              <a href={MOCK_URL} className="gdset-opt gdset-opt--link">
-                <span className="gdset-opt-top"><Fig name="mic" size={21} /><Fig name="circle" size={17} /></span>
-                <strong>Interview</strong>
-                <span>A live AI panel that follows your answers.</span>
-              </a>
+              {MOCK_URL && (
+                <a href={MOCK_URL} target="_top" className="gdset-opt gdset-opt--link">
+                  <span className="gdset-opt-top"><Fig name="mic" size={21} /><Fig name="circle" size={17} /></span>
+                  <strong>Interview</strong>
+                  <span>A live AI panel that follows your answers.</span>
+                </a>
+              )}
               <div className="gdset-opt" aria-pressed="true" role="group" aria-label="Group discussion, chosen">
                 <span className="gdset-opt-top"><Fig name="messages-square" size={21} /><Fig name="circle-check" size={17} /></span>
                 <strong>Group discussion</strong>
@@ -281,7 +286,9 @@ export default function NewPracticePage() {
             <strong>Feedback on every contribution</strong>
             <span>Initiating · Structuring · Listening · Building on others · Concluding</span>
           </div>
-          <a href={MOCK_URL} className="gdset-link">Set up an interview instead <Fig name="arrow-right" size={16} /></a>
+          {MOCK_URL && (
+            <a href={MOCK_URL} target="_top" className="gdset-link">Set up an interview instead <Fig name="arrow-right" size={16} /></a>
+          )}
         </section>
       </div>
 
