@@ -179,6 +179,16 @@ async def assert_not_in_active_session(
     """One live seat per student: you cannot sit in two unfinished discussions."""
     # Find any unfinished session this user is already seated in.
     current = await repo.active_session_for_user(session, user.id)
+    # A practice set up and never begun holds nothing, and its page has no way to leave it:
+    # going back and setting up another lets the first one go.
+    if (
+        current is not None
+        and current.id != except_session
+        and current.mode == "solo"
+        and current.state in {SessionState.CREATED, SessionState.WAITING, SessionState.READY}
+    ):
+        await leave(session, current, user)
+        current = await repo.active_session_for_user(session, user.id)
     # Allow the one session we are explicitly acting on (except_session).
     if current is not None and current.id != except_session:
         raise ConflictError(
