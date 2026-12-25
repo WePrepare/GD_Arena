@@ -30,18 +30,27 @@ Depends on: ai_platform (package, bridge, skill_graph), common/config,
             speech/stt, and Platform_Core's `ai_core`.
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import re
+import time
 import uuid
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from ai_core import identity
 from ai_core.evidence import EvidenceRef
 from httpx import AsyncClient
 
 from services.ai_platform import skill_graph
-from services.ai_platform.bridge import platform_email, platform_subject
+from services.ai_platform.bridge import (
+    platform_email,
+    platform_subject,
+    require_signed_identity,
+)
 from services.common.config import REPO_ROOT, settings
 from services.speech.stt import StubSTT, set_stt_provider
 
@@ -137,6 +146,54 @@ async def test_only_a_student_the_platform_named_signs_in(client: AsyncClient, b
     """Missing or non-student identities are refused with 401."""
     response = await client.post("/api/v1/auth/platform", headers=headers)
     assert response.status_code == 401
+
+
+SIGNING_SECRET = "a-test-signing-secret-of-enough-length"
+
+
+def _signed(subject: str, role: str = "student", *, ttl: int = 60, secret=SIGNING_SECRET) -> dict:
+    """The one header the shell's server adds, signed as `server/prod.ts` signs it."""
+
+    def b64(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    claim = {"role": role, "sub": subject, "exp": int(time.time()) + ttl}
+    payload = b64(json.dumps(claim).encode())
+    mac = hmac.new(secret.encode(), f"v1.{payload}".encode(), hashlib.sha256).digest()
+    return {"X-Identity": f"v1.{payload}.{b64(mac)}"}
+
+
+@pytest.fixture
+def signed_only(monkeypatch, bridge_on):
+    """GD as deployed: it believes the shell's signature and nothing else."""
+    monkeypatch.setenv("IDENTITY_SECRET", SIGNING_SECRET)
+    require_signed_identity()
+    yield
+    identity.set_resolver(None)
+
+
+async def test_deployed_gd_believes_only_what_the_shell_signed(client: AsyncClient, signed_only):
+    """GD has its own public address, so a header a browser can type names nobody."""
+    url = "/api/v1/auth/platform"
+    assert (await client.post(url, headers=_student())).status_code == 401
+    forged = _signed(STUDENT, secret="somebody-elses-secret-of-enough-length")
+    assert (await client.post(url, headers={**_student(), **forged})).status_code == 401
+    stale = _signed(STUDENT, ttl=-5)
+    assert (await client.post(url, headers=stale)).status_code == 401
+    assert (await client.post(url, headers=_signed("admin-1", "admin"))).status_code == 401
+    assert (await client.post(url, headers=_signed(STUDENT))).status_code == 200
+
+
+def test_gd_will_not_start_open_to_anybody(monkeypatch, bridge_on):
+    """The bridge on, outside a laptop, with no secret: refuse rather than believe headers."""
+    monkeypatch.delenv("IDENTITY_SECRET", raising=False)
+    monkeypatch.delenv("AI_REQUIRE_SIGNED_IDENTITY", raising=False)
+    require_signed_identity()  # a laptop
+    monkeypatch.setattr(settings, "app_env", "production")
+    with pytest.raises(RuntimeError, match="IDENTITY_SECRET"):
+        require_signed_identity()
+    monkeypatch.setattr(settings, "platform_bridge", False)
+    require_signed_identity()  # on its own, there is no platform sign-in to protect
 
 
 def test_a_platform_subject_round_trips_and_nothing_else_is_one():

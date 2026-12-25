@@ -40,6 +40,7 @@ from fastapi.responses import JSONResponse  # error responses
 from prometheus_fastapi_instrumentator import Instrumentator  # exposes /metrics for Prometheus
 from sqlalchemy import text  # raw SELECT 1 for the health check
 
+from services.ai_platform.bridge import erase_router, require_signed_identity
 from services.ai_platform.bridge import router as platform_router
 from services.ai_platform.deps import router as platform_deps_router
 from services.auth.router import router as auth_router
@@ -79,6 +80,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Startup: switch logging to JSON before anything else logs.
     configure_logging(settings.log_level)
     settings.require_real_secrets()
+    require_signed_identity()
     logger.info(
         "backend starting",
         extra={"env": settings.app_env, "url": f"http://{settings.api_host}:{settings.api_port}"},
@@ -185,4 +187,5 @@ app.include_router(briefs_router)
 app.include_router(coaching_router)
 app.include_router(privacy_router)
 app.include_router(platform_router)
+app.include_router(erase_router)
 app.include_router(platform_deps_router)

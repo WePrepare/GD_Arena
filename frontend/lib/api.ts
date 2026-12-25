@@ -98,9 +98,10 @@ export const tokenStore = {
 
 /**
  * Sign in as the student the AI Interviewer platform says this is (M14 Day 4).
- * The headers are the platform's development identity, which GD's backend
- * honours only with PLATFORM_BRIDGE=1. The name is URI-encoded: a header is
- * Latin-1, and a student's name need not be.
+ * Laptops only: these headers are the platform's development identity, and a
+ * deployed GD ignores them. There the shell signs the student in itself and
+ * hands the tokens over (`tokensFromHash`). The name is URI-encoded: a header
+ * is Latin-1, and a student's name need not be.
  */
 export async function platformSignIn(candidate: string, name: string): Promise<TokenPair> {
   const response = await fetch(`${API_URL}/api/v1/auth/platform`, {
@@ -113,6 +114,15 @@ export async function platformSignIn(candidate: string, name: string): Promise<T
   });
   if (!response.ok) throw await toError(response);
   return (await response.json()) as TokenPair;
+}
+
+/** The tokens the platform's shell put after the `#` of the address, if it did. */
+export function tokensFromHash(hash: string): TokenPair | null {
+  const given = new URLSearchParams(hash.replace(/^#/, ""));
+  const access_token = given.get("access_token");
+  const refresh_token = given.get("refresh_token");
+  if (!access_token || !refresh_token) return null;
+  return { access_token, refresh_token, token_type: "bearer", expires_at: "" };
 }
 
 /** Turn a failed fetch Response into an ApiError, reading the backend's error shapes. */
