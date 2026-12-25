@@ -220,6 +220,7 @@ class PracticeRoom:
         # Someone (student or persona) has already wrapped the discussion up.
         self.concluded = False
         self.assessed = False  # drive conditions: no hints
+        self.level = panel.level_for(None)  # the pace the student chose
         self.nudged_at = 0.0
         # A persona just put a question to another persona by name; that one answers next.
         self.pending_address: str | None = None
@@ -255,6 +256,7 @@ class PracticeRoom:
             self.moderator = panel.pick_moderator(self.personas)
             self._started_at_gd = gd
             self.assessed = gd.assessed
+            self.level = panel.level_for(gd.difficulty)
             await self._restore(db)
         warm = getattr(get_persona_llm_provider(), "warm_up", None)
         if warm is not None and self.warming is None:
@@ -770,7 +772,8 @@ class PracticeRoom:
                 if self.forced:
                     continue  # a turn is owed (the persona a redirect named): take it now
                 # Otherwise a follow-on speaker joins only some of the time (natural pacing).
-                if self.pending_address is None and random.random() > CHAIN_PROBABILITY:
+                chance = CHAIN_PROBABILITY * self.level.crowding
+                if self.pending_address is None and random.random() > chance:
                     return
                 await asyncio.sleep(0.6)
         except asyncio.CancelledError:
@@ -821,7 +824,8 @@ class PracticeRoom:
                     continue
                 # How long the room has been quiet, and how long to tolerate (shorter near the end).
                 quiet = time.monotonic() - self.last_activity
-                nudge_after = WRAP_UP_IDLE_SECONDS if when.converging else IDLE_SECONDS
+                usual = WRAP_UP_IDLE_SECONDS if when.converging else IDLE_SECONDS
+                nudge_after = usual * self.level.patience
                 # Never start a reply while someone is mid-speech or a reply is underway.
                 busy = (
                     self.speaking
@@ -911,6 +915,7 @@ class PracticeRoom:
             repeated=repeated,
             asked_ai=bool(self.ai_question),
             reply="text" if complete_text is not None else "json",
+            manner=self.level.manner,
         )
         prompt = f"Discussion so far:\n{history}\n\nWhat do you say next?"
         began = time.monotonic()

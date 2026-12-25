@@ -25,7 +25,7 @@ const FORMATS: { id: Format; icon: string; title: string; sub: string }[] = [
 const LEVELS: { id: string; icon: string; title: string; sub: string; tag: string }[] = [
   { id: "beginner", icon: "sprout", title: "Beginner", sub: "Gentle peers. Room to think between turns.", tag: "A good place to start" },
   { id: "intermediate", icon: "timer", title: "Intermediate", sub: "Peers push back and take the floor.", tag: "Feel the real round" },
-  { id: "advanced", icon: "flame", title: "Advanced", sub: "Assertive, fast, and quick to interrupt.", tag: "Bring your best listening" },
+  { id: "advanced", icon: "flame", title: "Advanced", sub: "Assertive and fast. They rarely leave a gap.", tag: "Bring your best listening" },
 ];
 
 const MINUTES = [3, 5, 8, 10, 15];
