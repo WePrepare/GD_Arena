@@ -853,7 +853,7 @@ async def test_the_level_the_student_chose_changes_the_room(
         rooms[level] = room.level
         await room.close()
         left = await client.post(
-            f"/api/v1/sessions/{made.json()['id']}/leave", headers=candidate_auth
+            f"/api/v1/lobbies/{made.json()['id']}/leave", headers=candidate_auth
         )
         assert left.is_success, left.text
     beginner, usual, advanced = (rooms[k] for k in ("beginner", "intermediate", "advanced"))

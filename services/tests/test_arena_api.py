@@ -189,9 +189,11 @@ async def test_a_booked_slot_opens_a_room_that_ai_will_fill(
 async def test_daily_cap_and_rate_limit(client: AsyncClient, candidate_auth: dict, monkeypatch):
     monkeypatch.setattr(settings, "daily_session_cap", 1)
     gd = await _practice(client, candidate_auth)
-    await client.post(f"/api/v1/sessions/{gd['id']}/leave", headers=candidate_auth)
+    left = await client.post(f"/api/v1/lobbies/{gd['id']}/leave", headers=candidate_auth)
+    assert left.is_success, left.text
     again = await client.post("/api/v1/practice", json=PRACTICE, headers=candidate_auth)
     assert again.status_code == 409
+    assert "today's session limit" in again.text
 
     monkeypatch.setattr(settings, "rate_limit_per_minute", 2)
     codes = [
